@@ -234,8 +234,9 @@ time), the compiler options, tsconfig and what it extends, the CLI options, `pac
 project up to the root, the Rojo project (and `*.project.json` files copied to the output), the plugin entries,
 `typetorch.json`, `TYPETORCH_DEBUG_MACROS`. Also when the Rojo resolvers answer differently. A missing, corrupt or old
 cache file means a full build, never an error. These always compile everything: `--logTruthyChanges`,
-`--writeTransformedFiles`, and the `removeComments`, `declaration` and `assumeChangesOnlyAffectDirectDependencies`
-compiler options. With tsconfig `plugins`, a diagnostic (a warning too) in a file the plugins didn't print also means a
+`--writeTransformedFiles`, and the `removeComments` and `assumeChangesOnlyAffectDirectDependencies` compiler options.
+With `declaration`, a compiled file's `.d.ts` (and `.d.ts.map`) is emitted again with its Luau
+and checked like it: a missing or edited declaration output compiles its file again. With tsconfig `plugins`, a diagnostic (a warning too) in a file the plugins didn't print also means a
 full compile of that build, because rbxtsc reports positions in the printed text. That compile saves no state, so the
 next build compares with the last good one.
 

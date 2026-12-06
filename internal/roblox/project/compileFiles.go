@@ -664,7 +664,19 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 			}
 			emittedFiles = append(emittedFiles, outPath)
 		}
+		var declarationSources map[string]string
+		if inc != nil && inc.old != nil {
+			declarationSources = make(map[string]string, len(fileWriteQueue))
+			for _, write := range fileWriteQueue {
+				declarationPath := declarationOutputPath(proxyProgram, write.sourceFile.FileName())
+				declarationSources[declarationPath] = write.sourceFile.FileName()
+				declarationSources[declarationPath+".map"] = write.sourceFile.FileName()
+			}
+		}
 		for _, write := range declarationWrites {
+			if sourceFileName, ok := declarationSources[write.fileName]; ok && inc.unchangedDeclaration(sourceFileName, write.fileName, write.text) {
+				continue
+			}
 			if data.ProjectOptions.WriteOnlyChanged {
 				if existing, err := os.ReadFile(write.fileName); err == nil && string(existing) == write.text {
 					continue
@@ -683,7 +695,7 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 
 	if inc != nil && !hasErrors(diags) {
 		benchmarkIfVerbose("save the incremental state", func() {
-			inc.commit(ctx, program, proxyProgram, allSourceFiles, transformed, proxyFiles, results)
+			inc.commit(ctx, program, proxyProgram, allSourceFiles, transformed, proxyFiles, results, declarationWrites)
 		})
 	}
 

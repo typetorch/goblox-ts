@@ -181,7 +181,7 @@ func incrementalTestTsconfig(plugins bool, extra string) string {
 `
 }
 
-func newIncrementalFixture(t *testing.T, rbxts string, plugins bool, persist bool) *incrementalFixture {
+func newIncrementalFixture(t *testing.T, rbxts string, plugins bool, persist bool, declarations bool) *incrementalFixture {
 	t.Helper()
 	dir := t.TempDir()
 	// expand 8.3 short names (C:/Users/PHASEN~1) so paths match the ones the program sees
@@ -197,7 +197,7 @@ func newIncrementalFixture(t *testing.T, rbxts string, plugins bool, persist boo
 	for name, text := range map[string]string{
 		"package.json":         `{ "name": "fixture" }`,
 		"default.project.json": incrementalTestProjectJSON,
-		"tsconfig.json":        incrementalTestTsconfig(plugins, ""),
+		"tsconfig.json":        incrementalTestTsconfig(plugins, declarationOptions(declarations)),
 		"src/shared/globals.d.ts": "declare function double(value: number): number;\n" +
 			"declare const GLOBAL_LIMIT: number;\n",
 		"src/shared/types.ts": "export interface Item {\n\tid: number;\n}\n",
@@ -324,6 +324,14 @@ func (f *incrementalFixture) wantErrorIn(step string, result *EmitResult, fileNa
 	f.t.Errorf("%s: no diagnostic in %s: %v", step, fileName, diagnosticLines(result.Diagnostics))
 }
 
+// declarationOptions are the tsconfig options that emit declaration files and their maps, when declarations is set.
+func declarationOptions(declarations bool) string {
+	if !declarations {
+		return ""
+	}
+	return `"declaration": true, "declarationMap": true,`
+}
+
 func TestIncrementalFixtures(t *testing.T) { //nolint:paralleltest // Build uses the global LogService and DiagnosticService.
 	oracle := os.Getenv("GOBLOX_ORACLE")
 	if oracle == "" {
@@ -337,15 +345,17 @@ func TestIncrementalFixtures(t *testing.T) { //nolint:paralleltest // Build uses
 
 	for _, plugins := range []bool{false, true} { //nolint:paralleltest // Build uses the global LogService and DiagnosticService.
 		for _, persist := range []bool{false, true} {
-			t.Run(fmt.Sprintf("plugins=%v,persist=%v", plugins, persist), func(t *testing.T) {
-				runIncrementalFixtures(t, rbxts, plugins, persist)
-			})
+			for _, declarations := range []bool{false, true} {
+				t.Run(fmt.Sprintf("plugins=%v,persist=%v,declarations=%v", plugins, persist, declarations), func(t *testing.T) {
+					runIncrementalFixtures(t, rbxts, plugins, persist, declarations)
+				})
+			}
 		}
 	}
 }
 
-func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bool) {
-	f := newIncrementalFixture(t, rbxts, plugins, persist)
+func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bool, declarations bool) {
+	f := newIncrementalFixture(t, rbxts, plugins, persist, declarations)
 	dir := f.dir
 
 	f.check("cold")
@@ -371,7 +381,8 @@ func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bo
 	editTestFile(t, dir, "src/client/quiet.ts", "QUIET = 1", "QUIET = 2")
 	result = f.check("leaf edit")
 	f.compiled("leaf edit", 1)
-	if len(result.EmittedFiles) != 1 {
+	// the Luau, and the d.ts (QUIET's literal type) but not its unchanged map
+	if wantWrites := map[bool]int{false: 1, true: 2}[declarations]; len(result.EmittedFiles) != wantWrites {
 		t.Errorf("leaf edit: wrote %v", result.EmittedFiles)
 	}
 
@@ -399,6 +410,29 @@ func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bo
 	editTestFile(t, dir, "src/shared/types.ts", "id: number;", "id: number;\n\tname?: string;")
 	f.check("type-only")
 	f.compiled("type-only", 2)
+
+	// an inferred type in a dependent's declaration (other.ts: VALUE = TYPED_PORT + 1)
+	editTestFile(t, dir, "src/shared/net.ts", "TYPED_PORT: number = 6", "TYPED_PORT: string = \"6\"")
+	f.check("shared type in a dependent's declaration")
+	if declarations && !strings.Contains(readTestFile(t, dir, "out/server/other.d.ts"), "VALUE: string") {
+		t.Errorf("shared type in a dependent's declaration:\n%s", readTestFile(t, dir, "out/server/other.d.ts"))
+	}
+	editTestFile(t, dir, "src/shared/net.ts", "TYPED_PORT: string = \"6\"", "TYPED_PORT: number = 6")
+	f.check("shared type in a dependent's declaration, back")
+
+	if declarations {
+		// declaration outputs are checked like the Luau ones
+		for _, name := range []string{"out/server/other.d.ts", "out/server/other.d.ts.map"} {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+				t.Fatal(err)
+			}
+			f.check("deleted " + name)
+			f.compiled("deleted "+name, 1)
+		}
+		writeTestFile(t, dir, "out/client/quiet.d.ts", "export declare const QUIET: 99;\n")
+		f.check("edited declaration output")
+		f.compiled("edited declaration output", 1)
+	}
 
 	// the file list
 	writeTestFile(t, dir, "src/client/added.ts", "export const ADDED = 1;\n")
@@ -589,7 +623,7 @@ func TestHibernate(t *testing.T) { //nolint:paralleltest // Build uses the globa
 	}
 	for _, plugins := range []bool{false, true} { //nolint:paralleltest // Build uses the global LogService and DiagnosticService.
 		t.Run(fmt.Sprintf("plugins=%v", plugins), func(t *testing.T) {
-			f := newIncrementalFixture(t, rbxts, plugins, false)
+			f := newIncrementalFixture(t, rbxts, plugins, false, false)
 			f.watchPersist = true
 			dir := f.dir
 			f.check("cold")
@@ -624,7 +658,7 @@ func TestEmitFirst(t *testing.T) { //nolint:paralleltest // Build uses the globa
 	if _, err := os.Stat(filepath.Join(rbxts, "compiler-types")); err != nil {
 		t.Skipf("no @rbxts/compiler-types in the oracle (set GOBLOX_ORACLE): %v", err)
 	}
-	f := newIncrementalFixture(t, rbxts, false, false)
+	f := newIncrementalFixture(t, rbxts, false, false, false)
 	f.watchPersist = true
 	dir := f.dir
 	f.check("cold")

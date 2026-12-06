@@ -32,6 +32,7 @@ import (
 	"github.com/microsoft/typescript-go/internal/core"
 	"github.com/microsoft/typescript-go/internal/execute/incremental"
 	"github.com/microsoft/typescript-go/internal/json"
+	"github.com/microsoft/typescript-go/internal/outputpaths"
 	"github.com/microsoft/typescript-go/internal/parser"
 	"github.com/microsoft/typescript-go/internal/roblox/nodepath"
 	"github.com/microsoft/typescript-go/internal/roblox/rojo"
@@ -81,6 +82,9 @@ type incrementalFile struct {
 	Printed    string `json:"printed,omitzero"`
 	Reprinted  bool   `json:"reprinted,omitzero"`
 	OutputHash string `json:"outputHash"`
+	// DtsHash and DtsMapHash are the hashes of its declaration outputs, when the build emits them
+	DtsHash    string `json:"dtsHash,omitzero"`
+	DtsMapHash string `json:"dtsMapHash,omitzero"`
 	// Clean is false when the file had diagnostics, which the next build has to report again
 	Clean bool `json:"clean,omitzero"`
 }
@@ -105,9 +109,11 @@ type incrementalBuild struct {
 }
 
 // incrementalEligible is false for what the state can't describe. KeepGoing writes the good files of a
-// failed build. writeTransformedFiles and logTruthyChanges are about every file, and the state doesn't
-// track declaration outputs (emitDeclarations writes them for the compiled files only). removeComments takes the JSDoc @metadata tags out of the d.ts signatures, though
-// macros read them from other files. assumeChangesOnlyAffectDirectDependencies skips dependents on purpose.
+// failed build. writeTransformedFiles and logTruthyChanges are about every file. removeComments takes the JSDoc
+// @metadata tags out of the d.ts signatures, though macros read them from other files.
+// assumeChangesOnlyAffectDirectDependencies skips dependents on purpose. Declaration outputs are tracked like the
+// Luau ones (DtsHash): a file's d.ts is emitted again whenever the file is compiled again, which is when its
+// d.ts signature or one it depends on changed, as in tsc's incremental emit.
 func incrementalEligible(opts BuildOptions, data *transform.ProjectData, options *core.CompilerOptions) bool {
 	if opts.Incremental == nil || opts.KeepGoing {
 		return false
@@ -115,7 +121,7 @@ func incrementalEligible(opts BuildOptions, data *transform.ProjectData, options
 	if data.ProjectOptions.WriteTransformedFiles || data.ProjectOptions.LogTruthyChanges {
 		return false
 	}
-	if options.GetEmitDeclarations() || options.RemoveComments.IsTrue() || options.AssumeChangesOnlyAffectDirectDependencies.IsTrue() {
+	if options.RemoveComments.IsTrue() || options.AssumeChangesOnlyAffectDirectDependencies.IsTrue() {
 		return false
 	}
 	// a persisted state follows the tsconfig, like tsc's .tsbuildinfo
@@ -176,13 +182,20 @@ func (s *IncrementalSession) begin(fs vfs.FS, loaded *loadedConfig, data *transf
 	}
 	if s.state != nil && s.state.key == b.key {
 		b.old = s.state
-		b.staleOutputs = staleOutputs(b.old, pathTranslator, sourceFiles)
+		b.staleOutputs = staleOutputs(b.old, pathTranslator, program, sourceFiles)
 	}
 	return b
 }
 
-// staleOutputs hashes the output of every compiled file that has one in the state.
-func staleOutputs(state *incrementalState, pathTranslator *rojo.PathTranslator, sourceFiles []*ast.SourceFile) map[string]bool {
+// staleOutputs hashes the outputs of every compiled file that has them in the state: its Luau and, when the
+// build emits them, its declaration files.
+func staleOutputs(state *incrementalState, pathTranslator *rojo.PathTranslator, program *compiler.Program, sourceFiles []*ast.SourceFile) map[string]bool {
+	options := program.Options()
+	declarationMaps := options.GetAreDeclarationMapsEnabled()
+	isStale := func(path string, hash string) bool {
+		text, err := os.ReadFile(path)
+		return err != nil || hash == "" || incremental.ComputeHash(string(text), false) != hash
+	}
 	stale := make([]bool, len(sourceFiles))
 	wg := core.NewWorkGroup(false)
 	for i, sourceFile := range sourceFiles {
@@ -191,8 +204,11 @@ func staleOutputs(state *incrementalState, pathTranslator *rojo.PathTranslator, 
 			continue
 		}
 		wg.Queue(func() {
-			text, err := os.ReadFile(pathTranslator.GetOutputPath(sourceFile.FileName()))
-			stale[i] = err != nil || incremental.ComputeHash(string(text), false) != entry.OutputHash
+			stale[i] = isStale(pathTranslator.GetOutputPath(sourceFile.FileName()), entry.OutputHash)
+			if !stale[i] && pathTranslator.Declaration {
+				declarationPath := declarationOutputPath(program, sourceFile.FileName())
+				stale[i] = isStale(declarationPath, entry.DtsHash) || declarationMaps && isStale(declarationPath+".map", entry.DtsMapHash)
+			}
 		})
 	}
 	wg.RunAndWait()
@@ -326,6 +342,28 @@ func (b *incrementalBuild) filesToProcess(ctx context.Context, proxyProgram *com
 	return subsetSources, subsetProxies
 }
 
+// declarationOutputPath is the d.ts output of a compiled file (ts.getOutputFileNames, which knows declarationDir).
+func declarationOutputPath(program *compiler.Program, fileName string) string {
+	return outputpaths.GetOutputDeclarationFileNameWorker(fileName, program.Options(), program)
+}
+
+// unchangedDeclaration is true when the declaration output fileName of the compiled file sourceFileName is on
+// disk and already has this text.
+func (b *incrementalBuild) unchangedDeclaration(sourceFileName string, fileName string, text string) bool {
+	if b.old == nil || b.staleOutputs[sourceFileName] {
+		return false
+	}
+	entry := b.old.files[sourceFileName]
+	if entry == nil {
+		return false
+	}
+	hash := entry.DtsHash
+	if strings.HasSuffix(fileName, ".map") {
+		hash = entry.DtsMapHash
+	}
+	return hash != "" && hash == incremental.ComputeHash(text, false)
+}
+
 // unchangedOutput is true when the file's output is on disk and already has this text.
 func (b *incrementalBuild) unchangedOutput(fileName string, source string) bool {
 	if b.old == nil || b.staleOutputs[fileName] {
@@ -337,7 +375,7 @@ func (b *incrementalBuild) unchangedOutput(fileName string, source string) bool 
 
 // commit makes this build the last good state. processed and results are the parallel lists of the files
 // this build compiled.
-func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program, proxyProgram *compiler.Program, sourceFiles []*ast.SourceFile, transformed map[string]string, processed []*ast.SourceFile, results []*fileResult) {
+func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program, proxyProgram *compiler.Program, sourceFiles []*ast.SourceFile, transformed map[string]string, processed []*ast.SourceFile, results []*fileResult, declarationWrites []declarationWrite) {
 	if b.blocked || len(proxyProgram.GetGlobalDiagnostics(ctx)) > 0 {
 		return
 	}
@@ -352,10 +390,19 @@ func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program
 		fileName := sourceFile.FileName()
 		printed, reprinted := transformed[fileName]
 		entry := &incrementalFile{Printed: printed, Reprinted: reprinted, Clean: true}
-		if b.old != nil && b.old.files[fileName] != nil {
-			entry.OutputHash = b.old.files[fileName].OutputHash
+		if old := b.old; old != nil && old.files[fileName] != nil {
+			entry.OutputHash = old.files[fileName].OutputHash
+			entry.DtsHash = old.files[fileName].DtsHash
+			entry.DtsMapHash = old.files[fileName].DtsMapHash
 		}
 		state.files[fileName] = entry
+	}
+	var declarationHashes map[string]string
+	if len(declarationWrites) > 0 {
+		declarationHashes = make(map[string]string, len(declarationWrites))
+		for _, write := range declarationWrites {
+			declarationHashes[write.fileName] = incremental.ComputeHash(write.text, false)
+		}
 	}
 
 	// the proxy's clean files are the ones compiled without a diagnostic, and whatever is not compiled
@@ -364,6 +411,12 @@ func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program
 		isProcessed[file] = true
 		entry := state.files[file.FileName()]
 		entry.OutputHash = incremental.ComputeHash(results[i].source, false)
+		if declarationHashes != nil {
+			// a missing hash makes the output stale for the next build
+			declarationPath := declarationOutputPath(proxyProgram, file.FileName())
+			entry.DtsHash = declarationHashes[declarationPath]
+			entry.DtsMapHash = declarationHashes[declarationPath+".map"]
+		}
 		if len(results[i].preEmitDiagnostics) == 0 && len(results[i].transformDiagnostics) == 0 {
 			b.proxy.MarkClean(file)
 		} else {
