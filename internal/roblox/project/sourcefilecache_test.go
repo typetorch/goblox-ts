@@ -34,7 +34,7 @@ func TestSourceFileCacheVerify(t *testing.T) {
 		if len(errs) > 0 {
 			t.Fatalf("config: %v", errs)
 		}
-		program := config.newProgramWithCache(cache, verify)
+		program := config.newProgramWithCache(cache, verify, true)
 		for _, file := range program.GetSourceFiles() {
 			if strings.HasSuffix(file.FileName(), "/a.ts") {
 				return file.Text()

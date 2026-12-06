@@ -43,6 +43,15 @@ type ProgramOptions struct {
 	TypingsLocation             string
 	ProjectName                 string
 	Tracing                     *tracing.Tracing
+	// CheckSourceFilesOnly (goblox) tells the checker pool that only the program's source files are checked: its
+	// declaration and external library files are never checked themselves, so they get no weight when the files are
+	// divided among the checkers, and the source files are placed first.
+	CheckSourceFilesOnly bool
+}
+
+// CheckSourceFilesOnly is ProgramOptions.CheckSourceFilesOnly (goblox).
+func (p *Program) CheckSourceFilesOnly() bool {
+	return p.opts.CheckSourceFilesOnly
 }
 
 func (p *ProgramOptions) canUseProjectReferenceSource() bool {

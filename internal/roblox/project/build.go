@@ -600,7 +600,7 @@ func build(ctx context.Context, fs vfs.FS, cwd string, tsConfigPath string, opts
 	}
 	var program *compiler.Program
 	benchmarkIfVerbose("create program", func() {
-		program = loaded.newProgramWithCache(opts.SourceFileCache, opts.VerifySourceFiles)
+		program = loaded.newProgramWithCache(opts.SourceFileCache, opts.VerifySourceFiles, true)
 		// parse and bind now, so the steps below are timed apart from them
 		program.BindSourceFiles()
 	})
