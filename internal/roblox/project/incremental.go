@@ -14,6 +14,7 @@ package project
 // either, so their warnings are reported by every build.
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -61,6 +62,30 @@ type IncrementalSession struct {
 	proxyFiles sync.Map // tspath.Path -> *ast.SourceFile
 	// lastCompiled counts the files the last build checked and transformed
 	lastCompiled int
+	// blobs are the printed-text blobs known to be on disk, by path
+	blobs   map[string]bool
+	blobsMu sync.Mutex
+}
+
+// knownBlob is whether the blob at path is known to be on disk.
+func (s *IncrementalSession) knownBlob(path string) bool {
+	s.blobsMu.Lock()
+	defer s.blobsMu.Unlock()
+	return s.blobs[path]
+}
+
+// setKnownBlob records whether the blob at path is on disk.
+func (s *IncrementalSession) setKnownBlob(path string, present bool) {
+	s.blobsMu.Lock()
+	defer s.blobsMu.Unlock()
+	if !present {
+		delete(s.blobs, path)
+		return
+	}
+	if s.blobs == nil {
+		s.blobs = map[string]bool{}
+	}
+	s.blobs[path] = true
 }
 
 type incrementalState struct {
@@ -78,10 +103,15 @@ type incrementalState struct {
 
 // incrementalFile is what the last good build knows about one compiled file.
 type incrementalFile struct {
-	// Printed is the plugins' output, when they changed the file
-	Printed    string `json:"printed,omitzero"`
-	Reprinted  bool   `json:"reprinted,omitzero"`
-	OutputHash string `json:"outputHash"`
+	// Printed is the plugins' output, when they changed the file (Reprinted). The cache file has only its hash,
+	// PrintedHash: the text is in a blob of the build's blob directory, read when plugin work needs it (printed).
+	// Without a blob directory the text is in the cache file.
+	Printed     string `json:"printed,omitzero"`
+	PrintedHash string `json:"printedHash,omitzero"`
+	Reprinted   bool   `json:"reprinted,omitzero"`
+	// printedLoaded is whether Printed has the text of PrintedHash
+	printedLoaded bool
+	OutputHash    string `json:"outputHash"`
 	// DtsHash and DtsMapHash are the hashes of its declaration outputs, when the build emits them
 	DtsHash    string `json:"dtsHash,omitzero"`
 	DtsMapHash string `json:"dtsMapHash,omitzero"`
@@ -95,7 +125,9 @@ type incrementalBuild struct {
 	key     string
 	// cachePath is "" when the state stays in memory
 	cachePath string
-	old       *incrementalState
+	// blobDir has the plugins' printed texts of the cache file, by hash ("" keeps them in the cache file)
+	blobDir string
+	old     *incrementalState
 	// staleOutputs are the compiled files whose output is missing or is not what the last build wrote
 	staleOutputs map[string]bool
 
@@ -175,6 +207,7 @@ func (s *IncrementalSession) begin(fs vfs.FS, loaded *loadedConfig, data *transf
 		}
 		if b.cachePath != "" {
 			s.cachePath = b.cachePath
+			b.blobDir = incrementalBlobDir(data, b.cachePath)
 		}
 		if b.cachePath != "" && s.state == nil {
 			s.state = readIncrementalCache(b.cachePath, b.key, loaded, program)
@@ -274,6 +307,7 @@ func (b *incrementalBuild) pluginWork(ctx context.Context, program *compiler.Pro
 		old = b.old.original
 	}
 	b.original = b.newProgram(ctx, program, old)
+	printedTexts := b.loadPrintedTexts(sourceFiles)
 	files := make([]*ast.SourceFile, 0, len(sourceFiles))
 	reused := map[string]string{}
 	for _, file := range sourceFiles {
@@ -284,10 +318,58 @@ func (b *incrementalBuild) pluginWork(ctx context.Context, program *compiler.Pro
 		if entry == nil || !b.original.IsClean(file) {
 			files = append(files, file)
 		} else if entry.Reprinted {
-			reused[file.FileName()] = entry.Printed
+			if printed, ok := printedTexts[file.FileName()]; ok {
+				reused[file.FileName()] = printed
+			} else {
+				// the plugins' text is gone from the blob directory: print the file again
+				files = append(files, file)
+			}
 		}
 	}
 	return files, reused
+}
+
+// loadPrintedTexts reads the printed texts of the reprinted entries of sourceFiles that the state has only the hash
+// of, in parallel. A missing or corrupt blob leaves its file out of the result.
+func (b *incrementalBuild) loadPrintedTexts(sourceFiles []*ast.SourceFile) map[string]string {
+	texts := map[string]string{}
+	if b.old == nil {
+		return texts
+	}
+	var mu sync.Mutex
+	wg := core.NewWorkGroup(false)
+	for _, file := range sourceFiles {
+		entry := b.old.files[file.FileName()]
+		if entry == nil || !entry.Reprinted {
+			continue
+		}
+		if entry.printedLoaded || entry.PrintedHash == "" {
+			texts[file.FileName()] = entry.Printed
+			continue
+		}
+		wg.Queue(func() {
+			if b.blobDir == "" {
+				return
+			}
+			blob := nodepath.Join(b.blobDir, entry.PrintedHash)
+			contents, err := os.ReadFile(blob)
+			text := string(contents)
+			if err != nil || incremental.ComputeHash(text, false) != entry.PrintedHash {
+				// this build writes it again
+				if err == nil {
+					_ = os.Remove(blob)
+				}
+				b.session.setKnownBlob(blob, false)
+				return
+			}
+			b.session.setKnownBlob(blob, true)
+			mu.Lock()
+			texts[file.FileName()] = text
+			mu.Unlock()
+		})
+	}
+	wg.RunAndWait()
+	return texts
 }
 
 // parseTransformed serves the plugins' text from the session when it did not change. Only a session with more
@@ -390,6 +472,10 @@ func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program
 		fileName := sourceFile.FileName()
 		printed, reprinted := transformed[fileName]
 		entry := &incrementalFile{Printed: printed, Reprinted: reprinted, Clean: true}
+		if reprinted {
+			entry.PrintedHash = incremental.ComputeHash(printed, false)
+			entry.printedLoaded = true
+		}
 		if old := b.old; old != nil && old.files[fileName] != nil {
 			entry.OutputHash = old.files[fileName].OutputHash
 			entry.DtsHash = old.files[fileName].DtsHash
@@ -464,7 +550,7 @@ func (b *incrementalBuild) save(ctx context.Context, proxyProgram *compiler.Prog
 	wg.Wait()
 
 	if b.cachePath != "" {
-		if err := writeIncrementalCache(b.cachePath, state, b.original, b.proxy); err != nil {
+		if err := writeIncrementalCache(b.cachePath, b.blobDir, b.session, state, b.original, b.proxy); err != nil {
 			// the next build compiles everything, as without a cache
 			LogService.WriteLineIfVerbose("incremental: could not write the cache: " + err.Error())
 			_ = os.Remove(b.cachePath)
@@ -605,8 +691,49 @@ type incrementalCache struct {
 	RojoWarnings    []string                    `json:"rojoWarnings,omitzero"`
 }
 
-func writeIncrementalCache(path string, state *incrementalState, original *incremental.Program, proxy *incremental.Program) error {
-	cache := incrementalCache{Key: state.key, Files: state.files, RojoFingerprint: state.rojoFingerprint, RojoWarnings: state.rojoWarnings}
+// incrementalBlobDir is where the plugins' printed texts of the cache file at cachePath go: a folder of the project's
+// node_modules (node_modules/.cache/goblox/<cache>), which Rojo doesn't sync. It is "" without node_modules.
+func incrementalBlobDir(data *transform.ProjectData, cachePath string) string {
+	if info, err := os.Stat(data.NodeModulesPath); err != nil || !info.IsDir() {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(cachePath))
+	return nodepath.Join(data.NodeModulesPath, ".cache", "goblox", hex.EncodeToString(sum[:8]))
+}
+
+func writeIncrementalCache(path string, blobDir string, session *IncrementalSession, state *incrementalState, original *incremental.Program, proxy *incremental.Program) error {
+	var files map[string]*incrementalFile
+	if blobDir != "" {
+		if err := writePrintedBlobs(blobDir, session, state); err != nil {
+			return err
+		}
+		// the texts stay in the blobs
+		files = make(map[string]*incrementalFile, len(state.files))
+		for fileName, entry := range state.files {
+			if entry.Printed != "" {
+				stored := *entry
+				stored.Printed = ""
+				entry = &stored
+			}
+			files[fileName] = entry
+		}
+	} else {
+		// the texts stay in the cache file
+		files = make(map[string]*incrementalFile, len(state.files))
+		for fileName, entry := range state.files {
+			if entry.Reprinted && !entry.printedLoaded && entry.PrintedHash != "" {
+				// the text is in a blob this build can't reach: the next build compiles the file
+				continue
+			}
+			if entry.PrintedHash != "" {
+				stored := *entry
+				stored.PrintedHash = ""
+				entry = &stored
+			}
+			files[fileName] = entry
+		}
+	}
+	cache := incrementalCache{Key: state.key, Files: files, RojoFingerprint: state.rojoFingerprint, RojoWarnings: state.rojoWarnings}
 	buildInfoPath := strings.TrimSuffix(path, ".goblox"+nodepath.Extname(path)) + nodepath.Extname(path)
 	var err error
 	if original != nil {
@@ -622,19 +749,83 @@ func writeIncrementalCache(path string, state *incrementalState, original *incre
 		return err
 	}
 	sum := sha256.Sum256(body)
-	var contents strings.Builder
-	contents.WriteString(incrementalCacheMagic)
-	contents.WriteString(hex.EncodeToString(sum[:]))
-	contents.WriteByte('\n')
-	contents.Write(body)
+	contents := make([]byte, 0, len(incrementalCacheMagic)+hex.EncodedLen(len(sum))+1+len(body))
+	contents = append(contents, incrementalCacheMagic...)
+	contents = hex.AppendEncode(contents, sum[:])
+	contents = append(contents, '\n')
+	contents = append(contents, body...)
 
 	temporary := fmt.Sprintf("%s.%d.tmp", path, time.Now().UnixNano())
-	if err := outputFile(temporary, []byte(contents.String())); err != nil {
+	if err := outputFile(temporary, contents); err != nil {
 		return err
 	}
 	if err := os.Rename(temporary, path); err != nil {
 		_ = os.Remove(temporary)
 		return err
+	}
+	return nil
+}
+
+// writePrintedBlobs writes the printed texts of state to blobDir, one file per text named by its hash, unless the
+// session knows the blob is there, then deletes the blobs no entry refers to once they outnumber the live ones.
+func writePrintedBlobs(blobDir string, session *IncrementalSession, state *incrementalState) error {
+	live := make(map[string]bool, len(state.files))
+	var errs []error
+	var mu sync.Mutex
+	wg := core.NewWorkGroup(false)
+	for _, entry := range state.files {
+		if entry.PrintedHash == "" || live[entry.PrintedHash] {
+			continue
+		}
+		live[entry.PrintedHash] = true
+		if !entry.printedLoaded {
+			continue
+		}
+		blob := nodepath.Join(blobDir, entry.PrintedHash)
+		if session.knownBlob(blob) {
+			continue
+		}
+		wg.Queue(func() {
+			if _, err := os.Stat(blob); err == nil {
+				session.setKnownBlob(blob, true)
+				return
+			}
+			temporary := fmt.Sprintf("%s.%d.tmp", blob, time.Now().UnixNano())
+			err := outputFile(temporary, []byte(entry.Printed))
+			if err == nil {
+				if err = os.Rename(temporary, blob); err != nil {
+					_ = os.Remove(temporary)
+				}
+			}
+			if err == nil {
+				session.setKnownBlob(blob, true)
+			} else {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+		})
+	}
+	wg.RunAndWait()
+	if len(errs) > 0 {
+		return errs[0]
+	}
+
+	entries, err := os.ReadDir(blobDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if len(entries) > 2*len(live) {
+		for _, entry := range entries {
+			if !live[entry.Name()] {
+				blob := nodepath.Join(blobDir, entry.Name())
+				_ = os.Remove(blob)
+				session.setKnownBlob(blob, false)
+			}
+		}
 	}
 	return nil
 }
@@ -656,18 +847,17 @@ func parseIncrementalCache(path string, key string, loaded *loadedConfig, progra
 	if err != nil {
 		return nil, err
 	}
-	text := string(contents)
-	if !strings.HasPrefix(text, incrementalCacheMagic) {
+	text, found := bytes.CutPrefix(contents, []byte(incrementalCacheMagic))
+	if !found {
 		return nil, errors.New("the cache is from another version")
 	}
-	text = text[len(incrementalCacheMagic):]
-	checksum, body, found := strings.Cut(text, "\n")
-	sum := sha256.Sum256([]byte(body))
-	if !found || checksum != hex.EncodeToString(sum[:]) {
+	checksum, body, found := bytes.Cut(text, []byte("\n"))
+	sum := sha256.Sum256(body)
+	if !found || string(checksum) != hex.EncodeToString(sum[:]) {
 		return nil, errors.New("the cache is corrupt")
 	}
 	var cache incrementalCache
-	if unmarshalErr := json.Unmarshal([]byte(body), &cache); unmarshalErr != nil {
+	if unmarshalErr := json.Unmarshal(body, &cache); unmarshalErr != nil {
 		return nil, unmarshalErr
 	}
 	if cache.Key != key {

@@ -3,8 +3,10 @@ package project
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/core"
+	"github.com/microsoft/typescript-go/internal/execute/incremental"
 	"github.com/microsoft/typescript-go/internal/parser"
 	"github.com/microsoft/typescript-go/internal/tspath"
 )
@@ -578,6 +581,10 @@ func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bo
 	f.check("stray output")
 	f.compiled("stray output", 0)
 
+	if persist && plugins {
+		checkPrintedBlobs(t, f)
+	}
+
 	if persist {
 		cachePath := filepath.Join(dir, "out", "tsconfig.goblox.tsbuildinfo")
 		good := readTestFile(t, dir, "out/tsconfig.goblox.tsbuildinfo")
@@ -607,6 +614,108 @@ func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bo
 		}
 		f.check("cache: written again")
 		f.compiled("cache: written again", 0)
+	}
+}
+
+// checkPrintedBlobs: the plugins' printed texts are blobs of node_modules/.cache/goblox, not in the cache file. A
+// missing or corrupt blob makes its file print again, and the blobs no entry refers to are deleted once they
+// outnumber the live ones.
+func checkPrintedBlobs(t *testing.T, f *incrementalFixture) {
+	t.Helper()
+	dir := f.dir
+	dirs, err := filepath.Glob(filepath.Join(dir, "node_modules", ".cache", "goblox", "*"))
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("blob directories: %v, %v", dirs, err)
+	}
+	blobDir := dirs[0]
+	blobs := func() map[string]string {
+		entries, err := os.ReadDir(blobDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := map[string]string{}
+		for _, entry := range entries {
+			text, err := os.ReadFile(filepath.Join(blobDir, entry.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result[entry.Name()] = string(text)
+		}
+		return result
+	}
+	// a no-change build doesn't read the blobs: each step edits a file the plugins don't print
+	step := 0
+	touch := func() {
+		step++
+		writeTestFile(t, dir, "src/client/quiet.ts", readTestFile(t, dir, "src/client/quiet.ts")+fmt.Sprintf("// blobs %d\n", step))
+	}
+	// the live blobs are the ones the cache file refers to (the others are from earlier edits)
+	cache := readTestFile(t, dir, "out/tsconfig.goblox.tsbuildinfo")
+	if strings.Contains(cache, `"printed"`) {
+		t.Errorf("blobs: the cache file has printed texts")
+	}
+	all := blobs()
+	live := map[string]string{}
+	for _, match := range regexp.MustCompile(`"printedHash":"([0-9a-f]+)"`).FindAllStringSubmatch(cache, -1) {
+		text, ok := all[match[1]]
+		if !ok {
+			t.Fatalf("blobs: %s is missing", match[1])
+		}
+		live[match[1]] = text
+	}
+	if len(live) == 0 {
+		t.Fatal("blobs: none written")
+	}
+	for name, text := range live {
+		if incremental.ComputeHash(text, false) != name {
+			t.Errorf("blobs: %s has another text", name)
+		}
+	}
+	// whether a step wrote the live blobs again
+	hasLive := func() bool {
+		got := blobs()
+		for name, text := range live {
+			if got[name] != text {
+				return false
+			}
+		}
+		return true
+	}
+
+	for name := range all {
+		if err := os.Remove(filepath.Join(blobDir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touch()
+	f.check("blobs: missing")
+	if !hasLive() {
+		t.Errorf("blobs: missing, not written again")
+	}
+	f.check("blobs: written again")
+	f.compiled("blobs: written again", 0)
+
+	for name := range live {
+		if err := os.WriteFile(filepath.Join(blobDir, name), []byte("print(\"not the plugins' text\")\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touch()
+	f.check("blobs: corrupt")
+	if !hasLive() {
+		t.Errorf("blobs: corrupt, not written again")
+	}
+
+	// stale blobs stay until they outnumber the live ones twice
+	for i := range 2*len(live) + 1 {
+		if err := os.WriteFile(filepath.Join(blobDir, fmt.Sprintf("stale%d", i)), []byte("stale\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touch()
+	f.check("blobs: stale")
+	if got := blobs(); !maps.Equal(got, live) {
+		t.Errorf("blobs: stale ones kept: %d blobs, %d live", len(got), len(live))
 	}
 }
 

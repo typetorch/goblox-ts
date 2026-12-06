@@ -218,6 +218,10 @@ the changed files plus the importers of files whose d.ts signature changed, usin
 (`internal/roblox/project/incremental.go`). It leaves the tsbuildinfo path itself alone, and keeps its state in
 `<tsBuildInfoFile minus extension>.goblox.tsbuildinfo` (`out/tsconfig.goblox.tsbuildinfo`). This needs `incremental` or
 `composite` in the tsconfig, like tsc. `--noIncremental` (goblox only) compiles every file and doesn't touch the cache.
+With tsconfig `plugins`, the plugins' printed texts are not in the cache file but in
+`node_modules/.cache/goblox/<cache>/`, one file per text named by its hash, out of what Rojo syncs. A build reads only the
+ones it reuses. A missing or corrupt one prints its file again. Texts no build refers to are deleted once they outnumber
+the live ones two to one. Without `node_modules`, the texts stay in the cache file.
 
 **What is compiled.** A file is compiled again when its text changed, when the d.ts signature of something it depends on
 changed (transitively, through importers), when a global-scope file changed, when its last build reported a warning for
@@ -235,10 +239,10 @@ project up to the root, the Rojo project (and `*.project.json` files copied to t
 `typetorch.json`, `TYPETORCH_DEBUG_MACROS`. Also when the Rojo resolvers answer differently. A missing, corrupt or old
 cache file means a full build, never an error. These always compile everything: `--logTruthyChanges`,
 `--writeTransformedFiles`, and the `removeComments` and `assumeChangesOnlyAffectDirectDependencies` compiler options.
-With `declaration`, a compiled file's `.d.ts` (and `.d.ts.map`) is emitted again with its Luau
-and checked like it: a missing or edited declaration output compiles its file again. With tsconfig `plugins`, a diagnostic (a warning too) in a file the plugins didn't print also means a
-full compile of that build, because rbxtsc reports positions in the printed text. That compile saves no state, so the
-next build compares with the last good one.
+With `declaration`, a compiled file's `.d.ts` (and `.d.ts.map`) is emitted again with its Luau and checked like it: a
+missing or edited declaration output compiles its file again. With tsconfig `plugins`, a diagnostic (a warning too) in a
+file the plugins didn't print also means a full compile of that build, because rbxtsc reports positions in the printed
+text. That compile saves no state, so the next build compares with the last good one.
 
 **Output.** The result is byte-identical to a clean build, apart from volatile macros: `$git()`, `$compileTime()` and UUID
 user macros keep the value of the build that last compiled their file, as in rbxtsc. Delete the cache file, or use
