@@ -97,8 +97,6 @@ type incrementalBuild struct {
 
 	original *incremental.Program
 	proxy    *incremental.Program
-	// originalSignatures is precomputeOriginalSignatures's work
-	originalSignatures sync.WaitGroup
 	// blocked is set by a diagnostic that belongs to no compiled file, which only a full build reproduces
 	blocked         bool
 	rojoFingerprint string
@@ -276,8 +274,12 @@ func (b *incrementalBuild) pluginWork(ctx context.Context, program *compiler.Pro
 	return files, reused
 }
 
-// parseTransformed serves the plugins' text from the session when it did not change.
+// parseTransformed serves the plugins' text from the session when it did not change. Only a session with more
+// builds to come (Memory) keeps the files.
 func (b *incrementalBuild) parseTransformed(opts ast.SourceFileParseOptions, text string) *ast.SourceFile {
+	if !b.session.Memory {
+		return parser.ParseSourceFile(opts, text, core.EnsureScriptKindFromFileName(opts.FileName))
+	}
 	if value, ok := b.session.proxyFiles.Load(opts.Path); ok {
 		if file := value.(*ast.SourceFile); file.Text() == text && file.ParseOptions() == opts {
 			return file
@@ -286,6 +288,18 @@ func (b *incrementalBuild) parseTransformed(opts ast.SourceFileParseOptions, tex
 	file := parser.ParseSourceFile(opts, text, core.EnsureScriptKindFromFileName(opts.FileName))
 	b.session.proxyFiles.Store(opts.Path, file)
 	return file
+}
+
+// pruneProxyFiles drops the session's re-printed files that proxyProgram doesn't use: deleted files, files the
+// plugins no longer change and older texts.
+func (b *incrementalBuild) pruneProxyFiles(proxyProgram *compiler.Program) {
+	files := proxyProgram.FilesByPath()
+	b.session.proxyFiles.Range(func(key, value any) bool {
+		if files[key.(tspath.Path)] != value.(*ast.SourceFile) {
+			b.session.proxyFiles.Delete(key)
+		}
+		return true
+	})
 }
 
 // filesToProcess narrows the parallel lists of original and proxy files to the ones to check and transform.
@@ -362,7 +376,6 @@ func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program
 			b.proxy.MarkClean(file)
 		}
 	}
-	b.originalSignatures.Wait()
 	if b.original != nil {
 		// the plugins' diagnostics block the commit, so what they ran on is clean
 		for _, file := range program.GetSourceFiles() {
@@ -378,14 +391,12 @@ func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program
 	}
 }
 
-// precomputeOriginalSignatures computes the original program's d.ts signatures while the proxy program is
-// checked and transformed: they use the original program's checkers, which the plugins are done with.
-func (b *incrementalBuild) precomputeOriginalSignatures(ctx context.Context, proxyProgram *compiler.Program) {
-	if b.original == nil || b.original.GetProgram() == proxyProgram {
-		return
+// computeOriginalSignatures computes the original program's d.ts signatures once the plugins are done with its
+// checkers, so that the checkers can be released before the proxy program is checked.
+func (b *incrementalBuild) computeOriginalSignatures(ctx context.Context) {
+	if b.original != nil {
+		b.original.ComputeMissingSignatures(ctx)
 	}
-	original := b.original
-	b.originalSignatures.Go(func() { original.ComputeMissingSignatures(ctx) })
 }
 
 // save computes the d.ts signatures the next build compares with, writes the cache and keeps the state.

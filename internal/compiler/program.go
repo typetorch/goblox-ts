@@ -54,6 +54,18 @@ func (p *Program) CheckSourceFilesOnly() bool {
 	return p.opts.CheckSourceFilesOnly
 }
 
+// ReleaseCheckers (goblox) drops the program's checkers, so that the memory of the types they resolved can be
+// reclaimed, and replaces them with a pool that creates new ones when a checker is asked for again. No checker of
+// the program can be in use or be used concurrently.
+func (p *Program) ReleaseCheckers() {
+	if p.compilerCheckerPool == nil {
+		return
+	}
+	pool := newCheckerPoolWithTracing(p, p.opts.Tracing)
+	p.checkerPool = pool
+	p.compilerCheckerPool = pool
+}
+
 func (p *ProgramOptions) canUseProjectReferenceSource() bool {
 	return p.UseSourceOfProjectReference && !p.Config.CompilerOptions().DisableSourceOfProjectReferenceRedirect.IsTrue()
 }

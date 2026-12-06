@@ -423,6 +423,21 @@ func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bo
 	}
 	f.check("deleted file")
 
+	// a watch session keeps the re-printed files for its next builds, until they are deleted; a one-shot build none
+	writeTestFile(t, dir, "src/client/gone.ts", "export const GONE = double(1);\n")
+	f.check("re-printed file")
+	gone := tspath.ToPath(filepath.ToSlash(filepath.Join(dir, "src/client/gone.ts")), "", DefaultFS().UseCaseSensitiveFileNames())
+	if _, kept := f.session.proxyFiles.Load(gone); plugins && !persist && !kept || persist && kept {
+		t.Errorf("re-printed file: kept in the session = %v", kept)
+	}
+	if err := os.Remove(filepath.Join(dir, "src/client/gone.ts")); err != nil {
+		t.Fatal(err)
+	}
+	f.check("re-printed file deleted")
+	if _, kept := f.session.proxyFiles.Load(gone); kept {
+		t.Errorf("re-printed file deleted: still kept in the session")
+	}
+
 	// JSON is a program file and an asset
 	writeTestFile(t, dir, "src/shared/data.json", `{ "size": 1 }`)
 	writeTestFile(t, dir, "src/client/usesdata.ts", "import data from \"shared/data.json\";\nexport const SIZE: number = data.size;\n")
