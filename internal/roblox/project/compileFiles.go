@@ -335,6 +335,7 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 	if inc != nil && !transform.DiagnosticService.HasErrors() && inc.upToDate(program, sourceFiles) {
 		LogService.WriteLineIfVerbose("incremental: nothing changed")
 		inc.session.lastCompiled = 0
+		inc.refreshUpToDate()
 		for _, warning := range inc.old.rojoWarnings {
 			LogService.Warn(warning)
 		}

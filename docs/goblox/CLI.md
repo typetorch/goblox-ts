@@ -230,6 +230,14 @@ it, or when its output in `out/` is missing or isn't what goblox wrote. So a com
 which files the tsconfig `plugins` run on, because their output depends on types, and the program of the plugins' output
 decides what is checked and transformed. The other files reuse their printed text and their output.
 
+**Nothing changed.** A `goblox build` (not watch mode) decides that nothing changed before it creates the program, so it
+doesn't read or parse anything. It compares what the last good build saved: the cache key, the tsconfig's root files, the
+hash of every file of the program (`@rbxts/types` included), the `package.json` files between those in `node_modules`
+and their `node_modules` folder, the type root folders' entries, and the hashes of the outputs. It then copies the
+assets and removes stale outputs as any build does. When any of them differ, the build creates the program as before.
+The build skips this check when the project has a declaration asset with `baseUrl` or `paths`, or an asset whose name
+roblox-ts warns about.
+
 **Errors.** A build with an error writes nothing and changes no state, so the next build compares with the same last good
 build, compiles the same files and reports the same errors until they are fixed, also in files you didn't edit.
 

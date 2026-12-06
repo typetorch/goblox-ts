@@ -62,6 +62,8 @@ type IncrementalSession struct {
 	proxyFiles sync.Map // tspath.Path -> *ast.SourceFile
 	// lastCompiled counts the files the last build checked and transformed
 	lastCompiled int
+	// lastWithoutProgram is whether the last build was a no-change build without a program (tryUpToDate)
+	lastWithoutProgram bool
 	// blobs are the printed-text blobs known to be on disk, by path
 	blobs   map[string]bool
 	blobsMu sync.Mutex
@@ -127,7 +129,12 @@ type incrementalBuild struct {
 	cachePath string
 	// blobDir has the plugins' printed texts of the cache file, by hash ("" keeps them in the cache file)
 	blobDir string
-	old     *incrementalState
+	// what begin was given, for the no-change build of the next process (upToDateState)
+	program        *compiler.Program
+	pathTranslator *rojo.PathTranslator
+	outputs        *projectOutputs
+	sourceFiles    []*ast.SourceFile
+	old            *incrementalState
 	// staleOutputs are the compiled files whose output is missing or is not what the last build wrote
 	staleOutputs map[string]bool
 
@@ -195,8 +202,10 @@ func (s *IncrementalSession) Hibernate() {
 // begin picks the state to compare with and checks the outputs it describes.
 func (s *IncrementalSession) begin(fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData, pathTranslator *rojo.PathTranslator, program *compiler.Program, sourceFiles []*ast.SourceFile, outputs *projectOutputs) *incrementalBuild {
 	s.saving.Wait()
+	s.lastWithoutProgram = false
 	b := &incrementalBuild{session: s}
-	b.key = incrementalKey(fs, loaded, data, pathTranslator, program, outputs)
+	b.key = incrementalKey(fs, loaded, data, pathTranslator, PluginEntries(program), outputs)
+	b.program, b.pathTranslator, b.outputs, b.sourceFiles = program, pathTranslator, outputs, sourceFiles
 	if b.key == "" {
 		return nil
 	}
@@ -550,7 +559,7 @@ func (b *incrementalBuild) save(ctx context.Context, proxyProgram *compiler.Prog
 	wg.Wait()
 
 	if b.cachePath != "" {
-		if err := writeIncrementalCache(b.cachePath, b.blobDir, b.session, state, b.original, b.proxy); err != nil {
+		if err := writeIncrementalCache(b.cachePath, b.blobDir, b.session, state, b.original, b.proxy, b.upToDateState(state)); err != nil {
 			// the next build compiles everything, as without a cache
 			LogService.WriteLineIfVerbose("incremental: could not write the cache: " + err.Error())
 			_ = os.Remove(b.cachePath)
@@ -587,7 +596,7 @@ func decoratorText(file *ast.SourceFile) string {
 
 // incrementalKey covers everything outside the program's files that the output depends on. "" means the key
 // could not be computed, so nothing can be reused.
-func incrementalKey(fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData, pathTranslator *rojo.PathTranslator, program *compiler.Program, outputs *projectOutputs) string {
+func incrementalKey(fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData, pathTranslator *rojo.PathTranslator, pluginEntries []map[string]any, outputs *projectOutputs) string {
 	hash := sha256.New()
 	writeString := func(label string, value string) { fmt.Fprintf(hash, "%s %d\n%s\n", label, len(value), value) }
 	writeJSON := func(label string, value any) bool {
@@ -623,7 +632,7 @@ func incrementalKey(fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData
 	projectData.ProjectOptions.Watch = false
 	projectData.ProjectOptions.UsePolling = false
 	projectData.TransformersRan = false
-	if !writeJSON("project", &projectData) || !writeJSON("plugins", PluginEntries(program)) || !writeJSON("registered", RegisteredPlugins()) {
+	if !writeJSON("project", &projectData) || !writeJSON("plugins", pluginEntries) || !writeJSON("registered", RegisteredPlugins()) {
 		return ""
 	}
 
@@ -689,6 +698,8 @@ type incrementalCache struct {
 	Files           map[string]*incrementalFile `json:"files"`
 	RojoFingerprint string                      `json:"rojoFingerprint"`
 	RojoWarnings    []string                    `json:"rojoWarnings,omitzero"`
+	// UpToDate is what the next one-shot build needs to tell, without a program, that nothing changed
+	UpToDate *upToDateState `json:"upToDate,omitzero"`
 }
 
 // incrementalBlobDir is where the plugins' printed texts of the cache file at cachePath go: a folder of the project's
@@ -701,7 +712,7 @@ func incrementalBlobDir(data *transform.ProjectData, cachePath string) string {
 	return nodepath.Join(data.NodeModulesPath, ".cache", "goblox", hex.EncodeToString(sum[:8]))
 }
 
-func writeIncrementalCache(path string, blobDir string, session *IncrementalSession, state *incrementalState, original *incremental.Program, proxy *incremental.Program) error {
+func writeIncrementalCache(path string, blobDir string, session *IncrementalSession, state *incrementalState, original *incremental.Program, proxy *incremental.Program, upToDate *upToDateState) error {
 	var files map[string]*incrementalFile
 	if blobDir != "" {
 		if err := writePrintedBlobs(blobDir, session, state); err != nil {
@@ -733,7 +744,7 @@ func writeIncrementalCache(path string, blobDir string, session *IncrementalSess
 			files[fileName] = entry
 		}
 	}
-	cache := incrementalCache{Key: state.key, Files: files, RojoFingerprint: state.rojoFingerprint, RojoWarnings: state.rojoWarnings}
+	cache := incrementalCache{Key: state.key, Files: files, RojoFingerprint: state.rojoFingerprint, RojoWarnings: state.rojoWarnings, UpToDate: upToDate}
 	buildInfoPath := strings.TrimSuffix(path, ".goblox"+nodepath.Extname(path)) + nodepath.Extname(path)
 	var err error
 	if original != nil {
@@ -748,6 +759,11 @@ func writeIncrementalCache(path string, blobDir string, session *IncrementalSess
 	if err != nil {
 		return err
 	}
+	return writeIncrementalCacheBody(path, body)
+}
+
+// writeIncrementalCacheBody writes the cache file with body, through a temporary file.
+func writeIncrementalCacheBody(path string, body []byte) error {
 	sum := sha256.Sum256(body)
 	contents := make([]byte, 0, len(incrementalCacheMagic)+hex.EncodedLen(len(sum))+1+len(body))
 	contents = append(contents, incrementalCacheMagic...)
@@ -842,7 +858,8 @@ func readIncrementalCache(path string, key string, loaded *loadedConfig, program
 	return state
 }
 
-func parseIncrementalCache(path string, key string, loaded *loadedConfig, program *compiler.Program) (*incrementalState, error) {
+// readIncrementalCacheBody returns the JSON of the cache file at path, checked.
+func readIncrementalCacheBody(path string) ([]byte, error) {
 	contents, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -855,6 +872,14 @@ func parseIncrementalCache(path string, key string, loaded *loadedConfig, progra
 	sum := sha256.Sum256(body)
 	if !found || string(checksum) != hex.EncodeToString(sum[:]) {
 		return nil, errors.New("the cache is corrupt")
+	}
+	return body, nil
+}
+
+func parseIncrementalCache(path string, key string, loaded *loadedConfig, program *compiler.Program) (*incrementalState, error) {
+	body, err := readIncrementalCacheBody(path)
+	if err != nil {
+		return nil, err
 	}
 	var cache incrementalCache
 	if unmarshalErr := json.Unmarshal(body, &cache); unmarshalErr != nil {

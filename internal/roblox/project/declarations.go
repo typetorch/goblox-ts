@@ -100,6 +100,10 @@ func transformDeclarationFile(program *compiler.Program, fileName string) (strin
 	source := parseDeclarationText(fileName, stringutil.RemoveByteOrderMark(string(contents)))
 	p := printer.NewPrinter(printer.PrinterOptions{NewLine: core.NewLineKindLF}, printer.PrintHandlers{}, emitContext)
 	text := p.EmitSourceFile(source)
+	if program == nil {
+		// the no-change build without a program, which has no baseUrl or paths to rewrite (see tryUpToDate)
+		return text, nil
+	}
 	return applyTextEdits(text, transformPaths(program, parseDeclarationText(fileName, text), fileName)), nil
 }
 

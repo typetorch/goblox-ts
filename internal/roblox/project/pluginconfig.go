@@ -12,6 +12,7 @@ import (
 	"github.com/microsoft/typescript-go/internal/module"
 	"github.com/microsoft/typescript-go/internal/tsoptions"
 	"github.com/microsoft/typescript-go/internal/tspath"
+	"github.com/microsoft/typescript-go/internal/vfs"
 )
 
 // PluginEntries returns the tsconfig's `compilerOptions.plugins` entries, decoded to plain Go values
@@ -20,12 +21,15 @@ import (
 // the nearest config of the `extends` chain that sets it (a later `extends` entry overrides an earlier
 // one).
 func PluginEntries(program *compiler.Program) []map[string]any {
-	commandLine := program.CommandLine()
+	return pluginEntries(program.CommandLine(), program.Host().FS(), program.GetCurrentDirectory())
+}
+
+// pluginEntries is PluginEntries for the program of commandLine, before it is created.
+func pluginEntries(commandLine *tsoptions.ParsedCommandLine, fs vfs.FS, cwd string) []map[string]any {
 	if commandLine == nil || commandLine.ConfigFile == nil {
 		return nil
 	}
-	fs := program.Host().FS()
-	host := &parseHost{fs: fs, cwd: program.GetCurrentDirectory()}
+	host := &parseHost{fs: fs, cwd: cwd}
 	plugins, _ := findPluginsOption(host, commandLine.ConfigName(), map[string]bool{})
 	var entries []map[string]any
 	for _, plugin := range plugins {
@@ -163,9 +167,14 @@ func (e *UnregisteredPluginError) Error() string {
 // without a `transform` are language service plugins and are skipped. An entry whose transform has no
 // registered Go plugin is an *UnregisteredPluginError, and a factory error is returned wrapped.
 func PluginsForProgram(program *compiler.Program) ([]Plugin, []error) {
+	return pluginsForEntries(PluginEntries(program))
+}
+
+// pluginsForEntries creates the plugins of the entries PluginEntries returns.
+func pluginsForEntries(entries []map[string]any) ([]Plugin, []error) {
 	var plugins []Plugin
 	var errs []error
-	for _, entry := range PluginEntries(program) {
+	for _, entry := range entries {
 		name, ok := entry["transform"].(string)
 		if !ok {
 			continue

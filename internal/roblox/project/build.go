@@ -230,9 +230,17 @@ type projectOutputs struct {
 	// without an input, such as build info).
 	files  map[string]string
 	assets map[string]asset
+	// emitted are the outputs of the program's files, in order: what the outputs need the program for
+	emitted []emittedOutput
 }
 
 type asset struct{ input, output string }
+
+// emittedOutput is an output of a program file.
+type emittedOutput struct {
+	Output string `json:"output"`
+	Input  string `json:"input"`
+}
 
 func getOutputRoots(pathTranslator *rojo.PathTranslator, compilerOptions *core.CompilerOptions) []string {
 	roots := []string{pathTranslator.OutDir}
@@ -270,22 +278,15 @@ func validateProjectOutputs(pathTranslator *rojo.PathTranslator, compilerOptions
 var deploymentConfigRegex = regexp.MustCompile(`^.+\.project\.json$`)
 
 func getProjectOutputs(fs vfs.FS, program *compiler.Program, data *transform.ProjectData, pathTranslator *rojo.PathTranslator, configPaths map[string]bool) (*projectOutputs, error) {
+	outputs, _, err := collectProjectOutputs(fs, programOutputs(program, data, pathTranslator), program.Options(), data, pathTranslator, configPaths, true)
+	return outputs, err
+}
+
+// programOutputs are the outputs of the program's files.
+func programOutputs(program *compiler.Program, data *transform.ProjectData, pathTranslator *rojo.PathTranslator) []emittedOutput {
 	compilerOptions := program.Options()
-	outputs := &projectOutputs{
-		roots:  getOutputRoots(pathTranslator, compilerOptions),
-		files:  map[string]string{},
-		assets: map[string]asset{},
-	}
-
-	var err error
-	addOutput := func(output string, input string) {
-		key := projectPathKey(fs, output)
-		if previous, ok := outputs.files[key]; ok && previous != input && err == nil {
-			err = &diagnostics.ProjectError{Message: `Files "` + previous + `" and "` + input + `" both emit to "` + output + `".`}
-		}
-		outputs.files[key] = input
-	}
-
+	var emitted []emittedOutput
+	addOutput := func(output string, input string) { emitted = append(emitted, emittedOutput{output, input}) }
 	// imports can pull sources into the program even when files or exclude omit them
 	for _, sourceFile := range program.GetSourceFiles() {
 		if !program.SourceFileMayBeEmitted(sourceFile, false) {
@@ -307,6 +308,30 @@ func getProjectOutputs(fs vfs.FS, program *compiler.Program, data *transform.Pro
 				addOutput(declarationPath+".map", fileName)
 			}
 		}
+	}
+	return emitted
+}
+
+// collectProjectOutputs is getProjectOutputs with the outputs of the program's files given. checkNames reports
+// the assets with a file name roblox-ts warns about; without it, badName is whether there is one.
+func collectProjectOutputs(fs vfs.FS, emitted []emittedOutput, compilerOptions *core.CompilerOptions, data *transform.ProjectData, pathTranslator *rojo.PathTranslator, configPaths map[string]bool, checkNames bool) (outputs *projectOutputs, badName bool, err error) {
+	outputs = &projectOutputs{
+		roots:   getOutputRoots(pathTranslator, compilerOptions),
+		files:   map[string]string{},
+		assets:  map[string]asset{},
+		emitted: emitted,
+	}
+
+	addOutput := func(output string, input string) {
+		key := projectPathKey(fs, output)
+		if previous, ok := outputs.files[key]; ok && previous != input && err == nil {
+			err = &diagnostics.ProjectError{Message: `Files "` + previous + `" and "` + input + `" both emit to "` + output + `".`}
+		}
+		outputs.files[key] = input
+	}
+
+	for _, output := range emitted {
+		addOutput(output.Output, output.Input)
 	}
 
 	excluded := outputs.roots
@@ -349,7 +374,11 @@ func getProjectOutputs(fs vfs.FS, program *compiler.Program, data *transform.Pro
 					return
 				}
 			}
-			checkFileName(input)
+			if checkNames {
+				checkFileName(input)
+			} else if _, ok := FILENAME_WARNINGS[nodepath.Basename(input)]; ok {
+				badName = true
+			}
 			output := pathTranslator.GetOutputPath(input)
 			addOutput(output, input)
 			outputs.assets[projectPathKey(fs, output)] = asset{input, output}
@@ -375,7 +404,7 @@ func getProjectOutputs(fs vfs.FS, program *compiler.Program, data *transform.Pro
 			outputs.files[key] = ""
 		}
 	}
-	return outputs, err
+	return outputs, badName, err
 }
 
 func isPackageProject(data *transform.ProjectData) bool {
@@ -598,11 +627,13 @@ func build(ctx context.Context, fs vfs.FS, cwd string, tsConfigPath string, opts
 		LogService.Write("parse tsconfig and project data")
 		benchmarkEnd(setupStart)
 	}
+	if result, ok, upToDateErr := tryUpToDate(fs, loaded, data, configPaths, opts); ok {
+		return result, upToDateErr
+	}
 	var program *compiler.Program
 	benchmarkIfVerbose("create program", func() {
+		// the checkers bind the files when they need them: a build with nothing to compile never does
 		program = loaded.newProgramWithCache(opts.SourceFileCache, opts.VerifySourceFiles, true)
-		// parse and bind now, so the steps below are timed apart from them
-		program.BindSourceFiles()
 	})
 	if opts.Watch != nil {
 		// files the include patterns or imports pull in from outside rootDir, such as a typings folder

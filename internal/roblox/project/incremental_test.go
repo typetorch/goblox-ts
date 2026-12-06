@@ -310,6 +310,15 @@ func (f *incrementalFixture) check(step string) *EmitResult {
 	return result
 }
 
+// withoutProgram checks whether the last build was a no-change build without a program, which only a one-shot
+// build (persist) of a project without declaration assets resolved through baseUrl does.
+func (f *incrementalFixture) withoutProgram(step string, want bool) {
+	f.t.Helper()
+	if f.session.lastWithoutProgram != want {
+		f.t.Errorf("%s: without a program = %v, want %v", step, f.session.lastWithoutProgram, want)
+	}
+}
+
 func (f *incrementalFixture) compiled(step string, atMost int) {
 	f.t.Helper()
 	if f.session.lastCompiled > atMost {
@@ -375,6 +384,48 @@ func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bo
 	if len(result.EmittedFiles) != 0 {
 		t.Errorf("no change: wrote %v", result.EmittedFiles)
 	}
+	// the fixture's globals.d.ts is a declaration asset with declarations, and its baseUrl needs the program
+	fast := persist && !declarations
+	f.withoutProgram("no change", fast)
+
+	// the program's files outside of the tsconfig's
+	typesFile := "node_modules/@rbxts/compiler-types/types/core.d.ts"
+	typesText := readTestFile(t, dir, typesFile)
+	writeTestFile(t, dir, typesFile, typesText+"\ndeclare global {\n\tconst TYPES_EXTRA: number;\n}\n")
+	f.check("changed type package")
+	f.withoutProgram("changed type package", false)
+	writeTestFile(t, dir, typesFile, typesText)
+	f.check("changed type package, back")
+	f.withoutProgram("changed type package, back", false)
+	f.check("changed type package, built again")
+	f.withoutProgram("changed type package, built again", fast)
+	f.compiled("changed type package, built again", 0)
+
+	// a package in a type root, which the tsconfig's types leave out
+	writeTestFile(t, dir, "node_modules/@rbxts/extra/index.d.ts", "declare global {\n\tconst EXTRA: number;\n}\n")
+	f.check("added type package")
+	f.withoutProgram("added type package", false)
+	f.compiled("added type package", 0)
+	if err := os.RemoveAll(filepath.Join(dir, "node_modules/@rbxts/extra")); err != nil {
+		t.Fatal(err)
+	}
+	f.check("removed type package")
+	// the no-change build with the program saved the folder with the package
+	f.withoutProgram("removed type package", false)
+	f.compiled("removed type package", 0)
+	f.check("removed type package, built again")
+	f.withoutProgram("removed type package, built again", fast)
+
+	// a type package's package.json decides which of its files the program has
+	packageFile := "node_modules/@rbxts/compiler-types/package.json"
+	packageText := readTestFile(t, dir, packageFile)
+	writeTestFile(t, dir, packageFile, packageText+"\n")
+	f.check("changed package.json")
+	f.withoutProgram("changed package.json", false)
+	f.compiled("changed package.json", 0)
+	f.check("changed package.json, built again")
+	f.withoutProgram("changed package.json, built again", fast)
+	writeTestFile(t, dir, packageFile, packageText)
 
 	// edits that reach one file
 	editTestFile(t, dir, "src/client/quiet.ts", "export const QUIET = 1;", "// a comment\nexport const QUIET = 1;")
@@ -572,14 +623,20 @@ func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bo
 	writeTestFile(t, dir, "out/client/quiet.luau", "-- not what the compiler wrote\n")
 	f.check("changed output")
 	f.compiled("changed output", 1)
+	f.withoutProgram("changed output", false)
 	if err := os.Remove(filepath.Join(dir, "out/client/quiet.luau")); err != nil {
 		t.Fatal(err)
 	}
 	f.check("deleted output")
 	f.compiled("deleted output", 1)
+	f.withoutProgram("deleted output", false)
 	writeTestFile(t, dir, "out/client/stray.luau", "-- not an output\n")
 	f.check("stray output")
 	f.compiled("stray output", 0)
+	f.withoutProgram("stray output", fast)
+	if _, err := os.Stat(filepath.Join(dir, "out/client/stray.luau")); err == nil {
+		t.Errorf("stray output: out/client/stray.luau was not removed")
+	}
 
 	if persist && plugins {
 		checkPrintedBlobs(t, f)
