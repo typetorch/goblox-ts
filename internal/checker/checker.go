@@ -813,6 +813,7 @@ type Checker struct {
 	flowNodePostSuper                           map[*ast.FlowNode]bool
 	renamedBindingElementsInTypes               []*ast.Node
 	contextualInfos                             []ContextualInfo
+	expressionTypeCache                         *expressionTypeCache // goblox: roblox_exports.go
 	inferenceContextInfos                       []InferenceContextInfo
 	awaitedTypeStack                            []*Type
 	reverseMappedSourceStack                    []*Type
@@ -7645,6 +7646,13 @@ func (c *Checker) checkExpression(node *ast.Node) *Type {
 }
 
 func (c *Checker) checkExpressionEx(node *ast.Node, checkMode CheckMode) *Type {
+	if c.expressionTypeCache != nil {
+		return c.checkExpressionExCached(node, checkMode) // goblox: roblox_exports.go
+	}
+	return c.checkExpressionExUncached(node, checkMode)
+}
+
+func (c *Checker) checkExpressionExUncached(node *ast.Node, checkMode CheckMode) *Type {
 	if tr := c.tracer; tr != nil {
 		defer tr.Push(tracing.PhaseCheck, "checkExpression", map[string]any{"kind": node.Kind, "pos": node.Pos(), "end": node.End(), "path": ast.GetSourceFileOfNode(node).FileName()}, false)()
 	}

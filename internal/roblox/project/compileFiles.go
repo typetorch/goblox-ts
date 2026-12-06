@@ -245,6 +245,9 @@ func transformFiles(ctx context.Context, program *compiler.Program, renderTime *
 		wg.Go(func() {
 			c, done := program.GetTypeCheckerForFileExclusive(ctx, files[g.indices[0]])
 			defer done()
+			// the files are checked: from here on the checker only answers the transform's type queries
+			c.EnableExpressionTypeCache()
+			defer c.DisableExpressionTypeCache()
 
 			var services *transform.TransformServices
 			var servicesPanic string
@@ -261,6 +264,7 @@ func transformFiles(ctx context.Context, program *compiler.Program, renderTime *
 			for _, i := range g.indices {
 				file := files[i]
 				result := results[i]
+				c.ClearExpressionTypeCache()
 				if servicesPanic != "" {
 					result.panic = servicesPanic
 					continue
