@@ -5,10 +5,9 @@ import (
 	"runtime/debug"
 )
 
-// gcPercent is goblox's GOGC. A build allocates a lot and keeps most of it to the end, so collecting less
-// often pays: a fresh gnome-game build (647 files, 2-core laptop) took 24% less CPU and 18% less wall time
-// at 400 than at Go's 100, for 30% more peak memory (1.19 GB against 0.91 GB).
-const gcPercent = 400
+// gcPercent is goblox's GOGC. Keep it at Go's default 100 so dead checker/transform allocations are
+// reclaimed promptly instead of ballooning peak RSS on memory-constrained machines.
+const gcPercent = 100
 
 // TuneGC sets gcPercent and a soft memory limit of a third of the physical memory (at least 1 GiB), so the
 // GC collects sooner on a machine that has little. GOGC or GOMEMLIMIT in the environment leave Go's own
@@ -21,6 +20,16 @@ func TuneGC() {
 	if total := physicalMemory(); total > 0 {
 		debug.SetMemoryLimit(int64(max(total/3, 1<<30)))
 	}
+}
+
+// TuneLowMemoryGC configures tighter GC settings for --lowMemory / GOBLOX_LOW_MEMORY=1 builds
+// targeting < 400 MB peak RSS without GC thrashing, unless the caller explicitly set GOGC or GOMEMLIMIT.
+func TuneLowMemoryGC() {
+	if gcFromEnvironment() {
+		return
+	}
+	debug.SetGCPercent(50)
+	debug.SetMemoryLimit(385 << 20)
 }
 
 // idleGCPercent is the GOGC of a watcher between builds: Go's default. The polls make a little garbage

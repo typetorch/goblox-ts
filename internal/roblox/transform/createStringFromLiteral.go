@@ -30,6 +30,9 @@ func createStringFromLiteral(node *ast.Node) string {
 		end = len(source) - 2
 	}
 	text := source[1:end]
+	if strings.IndexByte(text, '\r') < 0 && strings.IndexByte(text, '\\') < 0 {
+		return text
+	}
 
 	// match TypeScript's normalization of physical line endings in templates, leaving written \r and \n escapes intact
 	// normalize before removing line continuations so CR, CRLF, and LF all use the same check

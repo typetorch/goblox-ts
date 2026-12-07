@@ -66,6 +66,76 @@ func (p *Program) ReleaseCheckers() {
 	p.compilerCheckerPool = pool
 }
 
+// NewStandaloneChecker (goblox) creates a fresh, unpooled type checker for p so callers can process
+// large projects in bounded-memory waves and drop each wave's checker immediately when finished.
+func (p *Program) NewStandaloneChecker() *checker.Checker {
+	var tracer *checker.Tracer
+	if p.opts.Tracing != nil {
+		tracer = checker.NewTracer(p.opts.Tracing, 0)
+	}
+	c, _ := checker.NewChecker(p, tracer)
+	return c
+}
+
+// DropReplacedSourceFiles (goblox) replaces every SourceFile in p whose pointer differs from proxy's
+// with a minimal metadata stub, allowing the replaced ASTs and binder data to be reclaimed before
+// checking and transforming proxy.
+func (p *Program) DropReplacedSourceFiles(proxy *Program) int {
+	if p == proxy || proxy == nil {
+		return 0
+	}
+	dropped := 0
+	for i, sf := range p.files {
+		if proxy.filesByPath[sf.Path()] != sf {
+			stub := sf.NewMetadataStub()
+			p.files[i] = stub
+			p.filesByPath[sf.Path()] = stub
+			dropped++
+		}
+	}
+	if dropped > 0 {
+		for i, sf := range p.sourceFilesToEmit {
+			if stub := p.filesByPath[sf.Path()]; stub != sf {
+				p.sourceFilesToEmit[i] = stub
+			}
+		}
+		p.ReleaseCheckers()
+	}
+	return dropped
+}
+
+// GetBindAndCheckDiagnosticsWithChecker (goblox) returns the bind and check diagnostics of sourceFile
+// using its already-locked checker so check and transform can run back-to-back per file.
+func (p *Program) GetBindAndCheckDiagnosticsWithChecker(ctx context.Context, fileChecker *checker.Checker, sourceFile *ast.SourceFile) []*ast.Diagnostic {
+	return p.getBindAndCheckDiagnosticsWithChecker(ctx, fileChecker, sourceFile)
+}
+
+// EmitBuilderSignatureWithChecker (goblox) emits the builder signature .d.ts of sourceFile using an
+// already-acquired exclusive checker and reusable text writer, avoiding per-file WorkGroup and pool allocations.
+func (p *Program) EmitBuilderSignatureWithChecker(fileChecker *checker.Checker, sourceFile *ast.SourceFile, writer printer.EmitTextWriter, writeFile WriteFile) {
+	if writer == nil {
+		writer = printer.NewTextWriter(p.Options().NewLine.GetNewLineCharacter(), 0)
+	} else {
+		writer.Clear()
+	}
+	fileChecker.WithEmitResolverUnlocked(func(emitResolver *checker.EmitResolver) {
+		host := &emitHost{
+			program:      p,
+			emitResolver: emitResolver,
+		}
+		e := &emitter{
+			writer:     writer,
+			host:       host,
+			sourceFile: sourceFile,
+			emitOnly:   EmitOnlyBuilderSignature,
+			writeFile:  writeFile,
+			tr:         p.opts.Tracing,
+		}
+		e.paths = outputpaths.GetOutputPathsFor(sourceFile, host.Options(), host, outputpaths.ForceEmitPaths{Dts: true})
+		e.emit()
+	})
+}
+
 func (p *ProgramOptions) canUseProjectReferenceSource() bool {
 	return p.UseSourceOfProjectReference && !p.Config.CompilerOptions().DisableSourceOfProjectReferenceRedirect.IsTrue()
 }
@@ -431,6 +501,90 @@ func (p *Program) ReuseProgram(changedFilePath tspath.Path, newHost CompilerHost
 	}
 	updateFileIncludeProcessor(result)
 	return result, newFile, true
+}
+
+// ReuseProgramWithHost (goblox) attempts to produce a new program by replacing all files in
+// replacedPaths in place using newHost (parsed in parallel), reusing the rest of p's files and
+// module resolutions. Returns (newProgram, parsed, true) on success, or (nil, parsed, false) when
+// any replaced file changed its imports/directives/module shape and needs a full NewProgram; callers
+// can still reuse the already-parsed files in parsed when falling back to NewProgram.
+func (p *Program) ReuseProgramWithHost(replacedPaths []tspath.Path, newHost CompilerHost) (*Program, map[string]*ast.SourceFile, bool) {
+	if len(replacedPaths) == 0 {
+		return p, nil, true
+	}
+	oldFiles := make([]*ast.SourceFile, len(replacedPaths))
+	for i, path := range replacedPaths {
+		oldFile := p.filesByPath[path]
+		if oldFile == nil || oldFile.ContentMapper() != "" {
+			return nil, nil, false
+		}
+		if _, inRedir := p.redirectFilesByPath[path]; inRedir {
+			return nil, nil, false
+		}
+		if _, isRedir := p.redirectTargetsMap[path]; isRedir {
+			return nil, nil, false
+		}
+		oldFiles[i] = oldFile
+	}
+	newFiles := make([]*ast.SourceFile, len(oldFiles))
+	wg := core.NewWorkGroup(p.SingleThreaded())
+	for i, oldFile := range oldFiles {
+		wg.Queue(func() {
+			newFiles[i] = newHost.GetSourceFile(oldFile.ParseOptions())
+		})
+	}
+	wg.RunAndWait()
+
+	parsed := make(map[string]*ast.SourceFile, len(newFiles))
+	canReuse := true
+	for i, oldFile := range oldFiles {
+		newFile := newFiles[i]
+		if newFile != nil {
+			parsed[oldFile.FileName()] = newFile
+		}
+		if !canReuse {
+			continue
+		}
+		if !p.canReplaceFileInProgram(oldFile, newFile) ||
+			p.importHelpersImportSpecifiers[oldFile.Path()] != nil || p.needsImportHelpersImportSpecifier(newFile) ||
+			p.jsxRuntimeImportSpecifiers[oldFile.Path()] != nil || p.jsxRuntimeImportSpecifier(newFile) != "" {
+			canReuse = false
+		}
+	}
+	if !canReuse {
+		return nil, parsed, false
+	}
+
+	newOpts := p.opts
+	newOpts.Host = newHost
+	result := &Program{
+		opts:                           newOpts,
+		comparePathsOptions:            p.comparePathsOptions,
+		processedFiles:                 p.processedFiles,
+		usesUriStyleNodeCoreModules:    p.usesUriStyleNodeCoreModules,
+		programDiagnostics:             p.programDiagnostics,
+		hasEmitBlockingDiagnostics:     p.hasEmitBlockingDiagnostics,
+		contentMapperOptionDiagnostics: slices.Clone(p.contentMapperOptionDiagnostics),
+	}
+	result.unresolvedImports.tryReuse(&p.unresolvedImports)
+	result.knownSymlinks.tryReuse(&p.knownSymlinks)
+	result.packageNames.tryReuse(&p.packageNames)
+	result.initCheckerPool()
+
+	replacedMap := make(map[tspath.Path]*ast.SourceFile, len(newFiles))
+	for _, nf := range newFiles {
+		replacedMap[nf.Path()] = nf
+	}
+	result.files = slices.Clone(result.files)
+	result.filesByPath = maps.Clone(result.filesByPath)
+	for i, f := range result.files {
+		if nf, ok := replacedMap[f.Path()]; ok {
+			result.files[i] = nf
+			result.filesByPath[nf.Path()] = nf
+		}
+	}
+	updateFileIncludeProcessor(result)
+	return result, parsed, true
 }
 
 func (p *Program) initCheckerPool() {

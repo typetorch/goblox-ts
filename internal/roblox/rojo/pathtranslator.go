@@ -87,8 +87,51 @@ func (t *PathTranslator) getLuauExt() string {
 	return luaExt
 }
 
+func makeRelativeFast(from, to string, p *pathInfo) string {
+	// Fast path when dirName is a clean normalized descendant of from (no backslashes or dot segments).
+	fromTrim := strings.TrimSuffix(from, "/")
+	toTrim := strings.TrimSuffix(to, "/")
+	if fromTrim != "" && toTrim != "" && p.fileName != "" && p.fileName != "." && p.fileName != ".." &&
+		!strings.ContainsAny(from, "\\") && !strings.ContainsAny(to, "\\") &&
+		!strings.Contains(from, "/.") && !strings.Contains(to, "/.") &&
+		!strings.Contains(from, "//") && !strings.Contains(to, "//") &&
+		!strings.ContainsAny(p.dirName, "\\") && !strings.Contains(p.dirName, "/.") && !strings.Contains(p.dirName, "//") {
+		var relDir string
+		matched := false
+		if p.dirName == fromTrim {
+			matched = true
+		} else if len(p.dirName) > len(fromTrim) && p.dirName[len(fromTrim)] == '/' && strings.HasPrefix(p.dirName, fromTrim) {
+			relDir = p.dirName[len(fromTrim)+1:]
+			matched = true
+		}
+		if matched {
+			var b strings.Builder
+			n := len(toTrim) + 1 + len(p.fileName)
+			if relDir != "" {
+				n += len(relDir) + 1
+			}
+			for _, ext := range p.exts {
+				n += len(ext)
+			}
+			b.Grow(n)
+			b.WriteString(toTrim)
+			b.WriteByte('/')
+			if relDir != "" {
+				b.WriteString(relDir)
+				b.WriteByte('/')
+			}
+			b.WriteString(p.fileName)
+			for _, ext := range p.exts {
+				b.WriteString(ext)
+			}
+			return b.String()
+		}
+	}
+	return nodepath.Join(to, nodepath.Relative(from, p.join()))
+}
+
 func makeRelativeFactory(from, to string) func(*pathInfo) string {
-	return func(p *pathInfo) string { return nodepath.Join(to, nodepath.Relative(from, p.join())) }
+	return func(p *pathInfo) string { return makeRelativeFast(from, to, p) }
 }
 
 func isTsExt(ext string) bool { return ext == tsExt || ext == tsxExt }

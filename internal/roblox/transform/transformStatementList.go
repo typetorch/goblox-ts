@@ -33,9 +33,16 @@ func getLastToken(state *TransformState, parent *ast.Node, statements []*ast.Nod
 		switch lastStatement.Parent.Kind {
 		case ast.KindSourceFile:
 			return lastStatement.Parent.AsSourceFile().EndOfFileToken
-		case ast.KindCaseClause, ast.KindDefaultClause:
-			// a clause ends with its last statement
+		case ast.KindCaseClause, ast.KindDefaultClause,
+			ast.KindForStatement, ast.KindForOfStatement, ast.KindForInStatement, ast.KindWhileStatement,
+			ast.KindWithStatement, ast.KindLabeledStatement:
+			// these containers end with their body statement, so the last token is always inside lastStatement
 			return nil
+		case ast.KindIfStatement:
+			ifStmt := lastStatement.Parent.AsIfStatement()
+			if ifStmt.ElseStatement == nil || ifStmt.ElseStatement == lastStatement {
+				return nil
+			}
 		}
 		lastToken := lsutil.GetLastToken(lastStatement.Parent, state.SourceFile)
 		if lastToken != nil && !isNodeDescendantOf(lastToken, lastStatement) {
@@ -113,6 +120,16 @@ func transformStatementList(state *TransformState, parent *ast.Node, statements 
 	}
 
 	if !state.CompilerOptions.RemoveComments.IsTrue() {
+		if state.Data != nil && state.Data.ProjectOptions.StripComments {
+			// StripComments only preserves //! directives at pos 0 (empty file with directives)
+			if len(statements) == 0 && parent != nil && parent.Kind == ast.KindSourceFile && !state.transformersRan() {
+				eof := parent.AsSourceFile().EndOfFileToken
+				if eof != nil && eof.Pos() == 0 {
+					result.PushList(state.sourceComments(0))
+				}
+			}
+			return result
+		}
 		if pos, ok := getLastTokenPos(statements); ok {
 			result.PushList(state.sourceComments(pos))
 			return result

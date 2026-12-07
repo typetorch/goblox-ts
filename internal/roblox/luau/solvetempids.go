@@ -44,12 +44,12 @@ type scope struct {
 }
 
 func createScope(parent *scope) *scope {
-	return &scope{ids: map[string]bool{}, lastTry: map[string]int{}, parent: parent}
+	return &scope{parent: parent}
 }
 
 func scopeHasId(s *scope, id string) bool {
 	for ; s != nil; s = s.parent {
-		if s.ids[id] {
+		if s.ids != nil && s.ids[id] {
 			return true
 		}
 	}
@@ -60,7 +60,7 @@ func scopeHasId(s *scope, id string) bool {
 // collide with the identifiers declared in its scope, and records it in state.SeenTempNodes.
 func SolveTempIds(state *RenderState, ast ListOrNode) {
 	var tempIdsToProcess []*TemporaryIdentifier
-	nodesToScopes := map[*TemporaryIdentifier]*scope{}
+	var nodesToScopes map[*TemporaryIdentifier]*scope
 
 	scopeStack := []*scope{createScope(nil)}
 
@@ -77,7 +77,12 @@ func SolveTempIds(state *RenderState, ast ListOrNode) {
 		}
 	}
 	registerId := func(name string) {
-		peekScopeStack().ids[name] = true
+		top := peekScopeStack()
+		if top.ids == nil {
+			top.ids = map[string]bool{name: true}
+		} else {
+			top.ids[name] = true
+		}
 	}
 
 	Visit(ast, &Visitor{
@@ -91,6 +96,9 @@ func SolveTempIds(state *RenderState, ast ListOrNode) {
 
 			switch n := node.(type) {
 			case *TemporaryIdentifier:
+				if nodesToScopes == nil {
+					nodesToScopes = map[*TemporaryIdentifier]*scope{}
+				}
 				nodesToScopes[n] = peekScopeStack()
 				tempIdsToProcess = append(tempIdsToProcess, n)
 			case *VariableDeclaration:
@@ -124,6 +132,12 @@ func SolveTempIds(state *RenderState, ast ListOrNode) {
 		},
 	})
 
+	if len(tempIdsToProcess) == 0 {
+		return
+	}
+	if state.SeenTempNodes == nil {
+		state.SeenTempNodes = make(map[int]string, len(tempIdsToProcess))
+	}
 	for _, tempId := range tempIdsToProcess {
 		if _, seen := state.SeenTempNodes[tempId.Id]; !seen {
 			s := nodesToScopes[tempId]
@@ -135,16 +149,26 @@ func SolveTempIds(state *RenderState, ast ListOrNode) {
 			}
 
 			input := "_" + tempId.Name
-			i, ok := s.lastTry[input]
-			if !ok {
-				i = 1
+			i := 1
+			if s.lastTry != nil {
+				if prev, ok := s.lastTry[input]; ok {
+					i = prev
+				}
 			}
 			for scopeHasId(s, input) {
 				input = "_" + tempId.Name + separator + itoa(i)
 				i++
 			}
-			s.lastTry[input] = i
-			s.ids[input] = true
+			if s.lastTry == nil {
+				s.lastTry = map[string]int{input: i}
+			} else {
+				s.lastTry[input] = i
+			}
+			if s.ids == nil {
+				s.ids = map[string]bool{input: true}
+			} else {
+				s.ids[input] = true
+			}
 
 			state.SeenTempNodes[tempId.Id] = input
 		}

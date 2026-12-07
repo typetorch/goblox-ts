@@ -3,8 +3,6 @@ package transform
 // Port of TSTransformer/nodes/expressions/transformIdentifier.ts.
 
 import (
-	"slices"
-
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/roblox/diagnostics"
 	"github.com/microsoft/typescript-go/internal/roblox/luau"
@@ -12,25 +10,23 @@ import (
 
 // transformIdentifierDefined is TSTransformer/nodes/expressions/transformIdentifier.ts transformIdentifierDefined.
 func transformIdentifierDefined(state *TransformState, node *ast.Node) luau.AnyIdentifier {
-	var symbol *ast.Symbol
-	if ast.IsShorthandPropertyAssignment(node.Parent) {
-		symbol = state.TypeChecker.GetShorthandAssignmentValueSymbol(node.Parent)
-	} else {
-		symbol = state.TypeChecker.GetSymbolAtLocation(node)
-	}
+	symbol := state.GetSymbol(node)
 	assert(symbol != nil)
+	return transformIdentifierDefinedWithSymbol(state, node, symbol)
+}
 
+func transformIdentifierDefinedWithSymbol(state *TransformState, node *ast.Node, symbol *ast.Symbol) luau.AnyIdentifier {
 	if replacementId, ok := state.SymbolToIdMap[symbol]; ok {
 		identifier := luau.ShallowClone(replacementId)
-		markBinding(identifier, symbol, getBindingKey(state, symbol, node))
+		markBinding(state.MultiTransformState, identifier, symbol, getBindingKey(state, symbol, node))
 		return identifier
 	}
 
 	identifier := luau.Create(&luau.Identifier{
 		Name: node.Text(),
 	})
-	markBinding(identifier, symbol, getBindingKey(state, symbol, node))
-	tryMarkBuiltinLibrary(state, node, identifier)
+	markBinding(state.MultiTransformState, identifier, symbol, getBindingKey(state, symbol, node))
+	tryMarkBuiltinLibraryWithSymbol(state, node, symbol, identifier)
 	if effects, ok := state.MultiTransformState.FunctionEffects[symbol]; ok {
 		setCallEffects(identifier, effects)
 	}
@@ -96,14 +92,12 @@ func checkIdentifierHoist(state *TransformState, node *ast.Node, symbol *ast.Sym
 		return
 	}
 
-	declarationIdx := slices.Index(parent.Statements(), declarationStatement)
-	siblingIdx := slices.Index(parent.Statements(), sibling)
-
-	if siblingIdx > declarationIdx {
+	// Statements in a block are strictly ordered by Pos(), so Pos comparison replaces O(S) slices.Index scans.
+	if sibling != declarationStatement && sibling.Pos() > declarationStatement.Pos() {
 		return
 	}
 
-	if siblingIdx == declarationIdx {
+	if sibling == declarationStatement {
 		// non-async function declarations, class declarations, and variable statements can self refer
 		if (ast.IsFunctionDeclaration(declarationStatement) &&
 			!ast.HasSyntacticModifier(declarationStatement, ast.ModifierFlagsAsync)) ||
@@ -129,12 +123,7 @@ func transformIdentifier(state *TransformState, node *ast.Node) luau.Expression 
 		return luau.Create(&luau.Identifier{Name: node.Text()})
 	}
 
-	var symbol *ast.Symbol
-	if ast.IsShorthandPropertyAssignment(node.Parent) {
-		symbol = state.TypeChecker.GetShorthandAssignmentValueSymbol(node.Parent)
-	} else {
-		symbol = state.TypeChecker.GetSymbolAtLocation(node)
-	}
+	symbol := state.GetSymbol(node)
 	assert(symbol != nil)
 
 	macroManager := state.Services.MacroManager
@@ -187,5 +176,5 @@ func transformIdentifier(state *TransformState, node *ast.Node) luau.Expression 
 
 	checkIdentifierHoist(state, node, symbol)
 
-	return transformIdentifierDefined(state, node)
+	return transformIdentifierDefinedWithSymbol(state, node, symbol)
 }

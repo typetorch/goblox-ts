@@ -7426,6 +7426,11 @@ func (c *Checker) checkExpressionStatement(node *ast.Node) {
 // Returns the type of an expression. Unlike checkExpression, this function is simply concerned
 // with computing the type and may not fully check all contained sub-expressions for errors.
 func (c *Checker) getTypeOfExpression(node *ast.Node) *Type {
+	if c.expressionTypeCache != nil {
+		if t := c.getCachedExpressionType(node); t != nil {
+			return t
+		}
+	}
 	// Don't bother caching types that require no flow analysis and are quick to compute.
 	quickType := c.getQuickTypeOfExpression(node)
 	if quickType != nil {

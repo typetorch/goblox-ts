@@ -53,10 +53,19 @@ func getRelativeImport(sourceRbxPath rojo.RbxPath, moduleRbxPath rojo.RbxPath) [
 }
 
 func validateModule(state *TransformState, scope string) bool {
-	scopedModules := nodepath.Join(state.Data.NodeModulesPath, scope)
+	scopedModules := nodepath.Normalize(nodepath.Join(state.Data.NodeModulesPath, scope))
 	assert(state.CompilerOptions.TypeRoots != nil)
+	if mts := state.MultiTransformState; mts != nil {
+		if mts.normalizedTypeRoots == nil {
+			mts.normalizedTypeRoots = make(map[string]bool, len(state.CompilerOptions.TypeRoots))
+			for _, typeRoot := range state.CompilerOptions.TypeRoots {
+				mts.normalizedTypeRoots[nodepath.Normalize(typeRoot)] = true
+			}
+		}
+		return mts.normalizedTypeRoots[scopedModules]
+	}
 	for _, typeRoot := range state.CompilerOptions.TypeRoots {
-		if nodepath.Normalize(scopedModules) == nodepath.Normalize(typeRoot) {
+		if scopedModules == nodepath.Normalize(typeRoot) {
 			return true
 		}
 	}
@@ -172,8 +181,12 @@ func getProjectImportParts(
 		return []luau.Expression{luau.NewNone()}
 	}
 
-	sourceOutPath := state.PathTranslator.GetOutputPath(sourceFile.FileName())
-	sourceRbxPath := state.RojoResolver.GetRbxPathFromFilePath(sourceOutPath)
+	sourceOutPath := state.sourceOutPath
+	sourceRbxPath := state.sourceRbxPath
+	if sourceOutPath == "" || sourceFile != state.SourceFile {
+		sourceOutPath = state.PathTranslator.GetOutputPath(sourceFile.FileName())
+		sourceRbxPath = state.RojoResolver.GetRbxPathFromFilePath(sourceOutPath)
+	}
 	if sourceRbxPath == nil {
 		DiagnosticService.AddDiagnostic(diagnostics.Errors.NoRojoData.CreateWithRange(
 			sourceFile, sourceFile.Loc, nodepath.Relative(state.Data.ProjectPath, sourceOutPath), false,

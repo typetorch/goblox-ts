@@ -82,6 +82,9 @@ func (list *List) Push(value Node) {
 
 // PushList is `luau.list.pushList`. other becomes read-only.
 func (list *List) PushList(other *List) {
+	if other == nil {
+		return
+	}
 	Assert(!list.Readonly)
 	Assert(!other.Readonly)
 	other.Readonly = true
@@ -131,6 +134,9 @@ func (list *List) Unshift(value Node) {
 
 // UnshiftList is `luau.list.unshiftList`. other becomes read-only.
 func (list *List) UnshiftList(other *List) {
+	if other == nil {
+		return
+	}
 	Assert(!list.Readonly)
 	Assert(!other.Readonly)
 	other.Readonly = true
@@ -148,13 +154,16 @@ func (list *List) UnshiftList(other *List) {
 }
 
 // IsEmpty is `luau.list.isEmpty`.
-func (list *List) IsEmpty() bool { return list.Head == nil }
+func (list *List) IsEmpty() bool { return list == nil || list.Head == nil }
 
 // IsNonEmpty is `luau.list.isNonEmpty`.
-func (list *List) IsNonEmpty() bool { return list.Head != nil }
+func (list *List) IsNonEmpty() bool { return list != nil && list.Head != nil }
 
 // ForEach is `luau.list.forEach`.
 func (list *List) ForEach(callback func(value Node)) {
+	if list == nil {
+		return
+	}
 	for node := list.Head; node != nil; node = node.Next {
 		callback(node.Value)
 	}

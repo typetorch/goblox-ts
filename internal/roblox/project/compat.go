@@ -36,10 +36,77 @@ import (
 
 var compilerTypesIterableArity = regexp.MustCompile(`(?m)^interface (AsyncIterable|Iterable|AsyncIterableIterator|IterableIterator)<T> `)
 
-const compilerTypesIterableFile = "/@rbxts/compiler-types/types/Iterable.d.ts"
+const (
+	compilerTypesIterableFile   = "/@rbxts/compiler-types/types/Iterable.d.ts"
+	rbxtsTypesGeneratedFragment = "/@rbxts/types/include/generated/"
+)
+
+func isCompatRewrittenPath(p string) bool {
+	return strings.HasSuffix(p, compilerTypesIterableFile) ||
+		(strings.Contains(p, rbxtsTypesGeneratedFragment) && strings.HasSuffix(p, ".d.ts"))
+}
+
+// stripGeneratedDtsComments strips /** ... */ JSDoc comments from @rbxts/types generated .d.ts files
+// while preserving exact newline counts (so every declaration keeps its exact line and column number)
+// and keeping any comment containing @metadata or followed by code on the same line.
+func stripGeneratedDtsComments(src string) string {
+	first := strings.Index(src, "/**")
+	if first < 0 {
+		return src
+	}
+	out := make([]byte, 0, len(src)/2)
+	pos := 0
+	for {
+		idx := strings.Index(src[pos:], "/**")
+		if idx < 0 {
+			out = append(out, src[pos:]...)
+			break
+		}
+		start := pos + idx
+		endIdx := strings.Index(src[start+3:], "*/")
+		if endIdx < 0 {
+			out = append(out, src[pos:]...)
+			break
+		}
+		end := start + 3 + endIdx + 2
+		comment := src[start:end]
+		// Keep comment if it has @metadata or code follows on the same line
+		keep := strings.Contains(comment, "@metadata")
+		if !keep {
+			for j := end; j < len(src) && src[j] != '\n' && src[j] != '\r'; j++ {
+				if src[j] != ' ' && src[j] != '\t' {
+					keep = true
+					break
+				}
+			}
+		}
+		if keep {
+			out = append(out, src[pos:end]...)
+		} else {
+			// Also trim spaces/tabs immediately preceding /** on the same line if it's only indentation
+			linePrefixEnd := start
+			for linePrefixEnd > pos && (src[linePrefixEnd-1] == ' ' || src[linePrefixEnd-1] == '\t') {
+				linePrefixEnd--
+			}
+			if linePrefixEnd == pos || src[linePrefixEnd-1] == '\n' || src[linePrefixEnd-1] == '\r' {
+				out = append(out, src[pos:linePrefixEnd]...)
+			} else {
+				out = append(out, src[pos:start]...)
+			}
+			for j := start; j < end; j++ {
+				if src[j] == '\n' {
+					out = append(out, '\n')
+				}
+			}
+		}
+		pos = end
+	}
+	return string(out)
+}
 
 type compatFS struct {
 	vfs.FS
+	realOS bool
 }
 
 // WrapCompatFS returns fs with the TypeScript 7 compatibility rewrites applied on read.
@@ -47,12 +114,22 @@ func WrapCompatFS(fs vfs.FS) vfs.FS {
 	return &compatFS{FS: fs}
 }
 
+func isRealOSFS(fs vfs.FS) bool {
+	c, ok := fs.(*compatFS)
+	return ok && c.realOS
+}
+
 func (f *compatFS) ReadFile(path string) (string, bool) {
 	contents, ok := f.FS.ReadFile(path)
-	if ok && strings.HasSuffix(path, compilerTypesIterableFile) {
-		contents = compilerTypesIterableArity.ReplaceAllString(contents, "interface $1<T, TReturn = any, TNext = any> ")
+	if !ok {
+		return "", false
 	}
-	return contents, ok
+	if strings.HasSuffix(path, compilerTypesIterableFile) {
+		contents = compilerTypesIterableArity.ReplaceAllString(contents, "interface $1<T, TReturn = any, TNext = any> ")
+	} else if strings.Contains(path, rbxtsTypesGeneratedFragment) && strings.HasSuffix(path, ".d.ts") {
+		contents = stripGeneratedDtsComments(contents)
+	}
+	return contents, true
 }
 
 // isCompatDiagnostic reports whether d is a "removed option" error for an option roblox-ts requires, or

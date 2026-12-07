@@ -50,6 +50,17 @@ func newEmitResolver(checker *Checker) *EmitResolver {
 	return e
 }
 
+// WithEmitResolverUnlocked (goblox) runs fn with c's EmitResolver using a private unlocked mutex,
+// for callers that already hold c's exclusive checker lock via Program.GetTypeCheckerForFileExclusive.
+func (c *Checker) WithEmitResolverUnlocked(fn func(r *EmitResolver)) {
+	r := c.GetEmitResolver()
+	saved := r.checkerMu
+	var unlocked sync.Mutex
+	r.checkerMu = &unlocked
+	defer func() { r.checkerMu = saved }()
+	fn(r)
+}
+
 func (r *EmitResolver) GetJsxFactoryEntity(location *ast.Node) *ast.Node {
 	r.checkerMu.Lock()
 	defer r.checkerMu.Unlock()

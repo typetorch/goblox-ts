@@ -302,15 +302,18 @@ func newCheckerPool(program *Program) *checkerPool {
 	return newCheckerPoolWithTracing(program, nil)
 }
 
-func newCheckerPoolWithTracing(program *Program, tr *tracing.Tracing) *checkerPool {
+func programCheckerCount(program *Program) int {
 	checkerCount := 4
 	if program.SingleThreaded() {
 		checkerCount = 1
 	} else if c := program.Options().Checkers; c != nil {
 		checkerCount = *c
 	}
+	return max(min(checkerCount, len(program.files), 256), 1)
+}
 
-	checkerCount = max(min(checkerCount, len(program.files), 256), 1)
+func newCheckerPoolWithTracing(program *Program, tr *tracing.Tracing) *checkerPool {
+	checkerCount := programCheckerCount(program)
 
 	pool := &checkerPool{
 		program:  program,
@@ -320,6 +323,39 @@ func newCheckerPoolWithTracing(program *Program, tr *tracing.Tracing) *checkerPo
 	}
 
 	return pool
+}
+
+// PartitionFilesForCheckers (goblox) groups files into per-checker buckets using the pool's FENNEL
+// import-graph partitioner without allocating any checkers.
+func (p *Program) PartitionFilesForCheckers(files []*ast.SourceFile) [][]int {
+	if len(files) == 0 {
+		return nil
+	}
+	checkerCount := programCheckerCount(p)
+	if checkerCount <= 1 {
+		indices := make([]int, len(files))
+		for i := range files {
+			indices[i] = i
+		}
+		return [][]int{indices}
+	}
+	associations := computeCheckerAssociations(p, checkerCount)
+	fileToBucket := make(map[*ast.SourceFile]int, len(p.files))
+	for i, f := range p.files {
+		fileToBucket[f] = associations[i]
+	}
+	buckets := make([][]int, checkerCount)
+	for i, f := range files {
+		b := fileToBucket[f]
+		buckets[b] = append(buckets[b], i)
+	}
+	result := make([][]int, 0, checkerCount)
+	for _, b := range buckets {
+		if len(b) > 0 {
+			result = append(result, b)
+		}
+	}
+	return result
 }
 
 // GetChecker implements CheckerPool. When file is non-nil, returns the checker
@@ -376,57 +412,7 @@ func (p *checkerPool) createCheckers() {
 
 		wg.RunAndWait()
 
-		associations := make([]int, len(p.program.files))
-		if checkerCount > 1 {
-			baseWeights := make([]int, len(p.program.files))
-			importCounts := make([]int, len(p.program.files))
-			isDeclarationFile := make([]bool, len(p.program.files))
-			totalBaseWeight := 0
-			declarationBaseWeight := 0
-			sourceFilesOnly := p.program.opts.CheckSourceFilesOnly
-			for i, file := range p.program.files {
-				if sourceFilesOnly && (file.IsDeclarationFile || p.program.IsSourceFileFromExternalLibrary(file)) {
-					// never checked itself: placed after the source files, next to the files that import it
-					isDeclarationFile[i] = true
-					continue
-				}
-				baseWeight := getCheckerAssociationBaseWeight(file.NodeCount, len(file.Text()))
-				totalBaseWeight += baseWeight
-				if file.IsDeclarationFile {
-					declarationBaseWeight += baseWeight
-				}
-				baseWeights[i] = baseWeight
-				importCounts[i] = len(file.Imports())
-				isDeclarationFile[i] = file.IsDeclarationFile
-			}
-			if sourceFilesOnly && totalBaseWeight == 0 {
-				// no source files: weigh every file as usual
-				sourceFilesOnly = false
-				for i, file := range p.program.files {
-					baseWeights[i] = getCheckerAssociationBaseWeight(file.NodeCount, len(file.Text()))
-					totalBaseWeight += baseWeights[i]
-					if file.IsDeclarationFile {
-						declarationBaseWeight += baseWeights[i]
-					}
-					importCounts[i] = len(file.Imports())
-					isDeclarationFile[i] = file.IsDeclarationFile
-				}
-			}
-			policy := getCheckerAssociationPolicy(totalBaseWeight, declarationBaseWeight, checkerCount)
-			if policy.sourceFileWeightMultiplier != 1 {
-				// Apply this before import normalization. The policy intentionally
-				// increases both source-file work and the normalized import unit.
-				for i, declaration := range isDeclarationFile {
-					if !declaration {
-						baseWeights[i] *= policy.sourceFileWeightMultiplier
-					}
-				}
-			}
-			fileWeights := getCheckerAssociationWeights(baseWeights, importCounts)
-			adjacentFiles := p.getImportAdjacency()
-			fileOrder := getCheckerAssociationOrder(fileWeights, isDeclarationFile, policy.prioritizeSourceFiles)
-			associations = getCheckerAssociationsInOrder(fileWeights, adjacentFiles, fileOrder, checkerCount, policy.balancePenaltyMultiplier)
-		}
+		associations := computeCheckerAssociations(p.program, checkerCount)
 		p.fileAssociations = make(map[*ast.SourceFile]*checker.Checker, len(p.program.files))
 		for i, file := range p.program.files {
 			p.fileAssociations[file] = p.checkers[associations[i]]
@@ -434,22 +420,82 @@ func (p *checkerPool) createCheckers() {
 	})
 }
 
+func computeCheckerAssociations(program *Program, checkerCount int) []int {
+	associations := make([]int, len(program.files))
+	if checkerCount <= 1 {
+		return associations
+	}
+	baseWeights := make([]int, len(program.files))
+	importCounts := make([]int, len(program.files))
+	isDeclarationFile := make([]bool, len(program.files))
+	totalBaseWeight := 0
+	declarationBaseWeight := 0
+	sourceFilesOnly := program.opts.CheckSourceFilesOnly
+	for i, file := range program.files {
+		if sourceFilesOnly && (file.IsDeclarationFile || program.IsSourceFileFromExternalLibrary(file)) {
+			// never checked itself: placed after the source files, next to the files that import it
+			isDeclarationFile[i] = true
+			continue
+		}
+		baseWeight := getCheckerAssociationBaseWeight(file.NodeCount, len(file.Text()))
+		totalBaseWeight += baseWeight
+		if file.IsDeclarationFile {
+			declarationBaseWeight += baseWeight
+		}
+		baseWeights[i] = baseWeight
+		importCounts[i] = len(file.Imports())
+		isDeclarationFile[i] = file.IsDeclarationFile
+	}
+	if sourceFilesOnly && totalBaseWeight == 0 {
+		// no source files: weigh every file as usual
+		sourceFilesOnly = false
+		for i, file := range program.files {
+			baseWeight := getCheckerAssociationBaseWeight(file.NodeCount, len(file.Text()))
+			totalBaseWeight += baseWeight
+			if file.IsDeclarationFile {
+				declarationBaseWeight += baseWeight
+			}
+			baseWeights[i] = baseWeight
+			importCounts[i] = len(file.Imports())
+			isDeclarationFile[i] = file.IsDeclarationFile
+		}
+	}
+	policy := getCheckerAssociationPolicy(totalBaseWeight, declarationBaseWeight, checkerCount)
+	if policy.sourceFileWeightMultiplier != 1 {
+		// Apply this before import normalization. The policy intentionally
+		// increases both source-file work and the normalized import unit.
+		for i, declaration := range isDeclarationFile {
+			if !declaration {
+				baseWeights[i] *= policy.sourceFileWeightMultiplier
+			}
+		}
+	}
+	fileWeights := getCheckerAssociationWeights(baseWeights, importCounts)
+	adjacentFiles := getImportAdjacencyForProgram(program)
+	fileOrder := getCheckerAssociationOrder(fileWeights, isDeclarationFile, policy.prioritizeSourceFiles)
+	return getCheckerAssociationsInOrder(fileWeights, adjacentFiles, fileOrder, checkerCount, policy.balancePenaltyMultiplier)
+}
+
 // getImportAdjacency returns an undirected import graph represented by file
 // index. A directed import from A to B makes both files adjacent because either
 // file can benefit from sharing checker caches with the other.
 func (p *checkerPool) getImportAdjacency() [][]int {
-	fileIndices := make(map[*ast.SourceFile]int, len(p.program.files))
-	for i, file := range p.program.files {
+	return getImportAdjacencyForProgram(p.program)
+}
+
+func getImportAdjacencyForProgram(program *Program) [][]int {
+	fileIndices := make(map[*ast.SourceFile]int, len(program.files))
+	for i, file := range program.files {
 		fileIndices[file] = i
 	}
-	adjacentFiles := make([][]int, len(p.program.files))
-	for fileIndex, file := range p.program.files {
-		resolvedModules := p.program.resolvedModules[file.Path()]
+	adjacentFiles := make([][]int, len(program.files))
+	for fileIndex, file := range program.files {
+		resolvedModules := program.resolvedModules[file.Path()]
 		for _, resolved := range resolvedModules {
 			if resolved == nil || !resolved.IsResolved() {
 				continue
 			}
-			importedFile := p.program.GetSourceFileForResolvedModule(resolved.ResolvedFileName)
+			importedFile := program.GetSourceFileForResolvedModule(resolved.ResolvedFileName)
 			importedIndex, ok := fileIndices[importedFile]
 			if !ok || importedIndex == fileIndex {
 				continue

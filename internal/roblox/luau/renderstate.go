@@ -15,11 +15,12 @@ type RenderState struct {
 	SeenTempNodes  map[int]string
 	listNodesStack []*ListNode
 	tempIdFallback int
+	out            strings.Builder
 }
 
 // NewRenderState is `new RenderState()`.
 func NewRenderState() *RenderState {
-	return &RenderState{SeenTempNodes: map[int]string{}}
+	return &RenderState{}
 }
 
 // indents is sliced for indent levels up to its length, so pushIndent does not allocate.
@@ -38,10 +39,17 @@ func (s *RenderState) popIndent() { s.indent = s.indent[len(indentCharacter):] }
 // already be fully populated by this point; this is a fallback for when solveTempIds() does not catch
 // something properly.
 func (s *RenderState) GetTempName(node *TemporaryIdentifier) string {
-	name, ok := s.SeenTempNodes[node.Id]
+	var name string
+	var ok bool
+	if s.SeenTempNodes != nil {
+		name, ok = s.SeenTempNodes[node.Id]
+	}
 	if !ok {
 		name = "_" + strconv.Itoa(s.tempIdFallback)
 		s.tempIdFallback++
+		if s.SeenTempNodes == nil {
+			s.SeenTempNodes = map[int]string{}
+		}
 		s.SeenTempNodes[node.Id] = name
 	}
 	Assert(name != "")

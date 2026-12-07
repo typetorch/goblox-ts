@@ -62,6 +62,9 @@ func markStableLookup(expression luau.Expression) {
 
 // markPrimitiveValue is TSTransformer/util/evaluation/facts.ts markPrimitiveValue.
 func markPrimitiveValue(expression luau.Expression) {
+	if luau.IsSimplePrimitive(expression) {
+		return
+	}
 	updateAnnotated(expression, func(facts *annotated) { facts.primitive = true })
 }
 
@@ -102,21 +105,25 @@ func isPrimitiveValue(node luau.Expression) bool {
 	return false
 }
 
-// markBinding is TSTransformer/util/evaluation/facts.ts markBinding.
-func markBinding(identifier luau.AnyIdentifier, symbol *ast.Symbol, key *BindingKey) {
-	updateAnnotated(identifier, func(facts *annotated) { facts.binding = key })
+func isConstantSymbol(mts *MultiTransformState, symbol *ast.Symbol) bool {
+	if mts != nil {
+		if v, ok := mts.IsConstantSymbolCache[symbol]; ok {
+			return v
+		}
+	}
+	constant := false
 	declaration := symbol.ValueDeclaration
 	for _, d := range symbol.Declarations {
 		if ast.IsImportSpecifier(d) ||
 			ast.IsImportClause(d) ||
 			ast.IsNamespaceImport(d) ||
 			ast.IsImportEqualsDeclaration(d) {
-			markConstantReference(identifier)
+			constant = true
 			break
 		}
 	}
-	if declaration != nil && ast.IsFunctionDeclaration(declaration) {
-		updateAnnotated(identifier, func(facts *annotated) { facts.constant = true })
+	if !constant && declaration != nil && ast.IsFunctionDeclaration(declaration) {
+		constant = true
 	}
 	parent := declaration
 	for parent != nil &&
@@ -124,9 +131,34 @@ func markBinding(identifier luau.AnyIdentifier, symbol *ast.Symbol, key *Binding
 		parent = parent.Parent
 	}
 	if parent != nil && ast.IsVariableDeclaration(parent) && ast.IsVariableDeclarationList(parent.Parent) {
-		isConst := parent.Parent.Flags&ast.NodeFlagsConst != 0
-		updateAnnotated(identifier, func(facts *annotated) { facts.constant = isConst })
+		constant = parent.Parent.Flags&ast.NodeFlagsConst != 0
 	}
+	if mts != nil {
+		mts.IsConstantSymbolCache[symbol] = constant
+	}
+	return constant
+}
+
+// markBinding is TSTransformer/util/evaluation/facts.ts markBinding.
+func markBinding(mts *MultiTransformState, identifier luau.AnyIdentifier, symbol *ast.Symbol, key *BindingKey) {
+	constant := isConstantSymbol(mts, symbol)
+	updateAnnotated(identifier, func(facts *annotated) {
+		facts.binding = key
+		if constant {
+			facts.constant = true
+		} else {
+			// Match original: only VariableDeclaration explicitly sets facts.constant = false when let/var
+			declaration := symbol.ValueDeclaration
+			parent := declaration
+			for parent != nil &&
+				(ast.IsBindingElement(parent) || ast.IsObjectBindingPattern(parent) || ast.IsArrayBindingPattern(parent)) {
+				parent = parent.Parent
+			}
+			if parent != nil && ast.IsVariableDeclaration(parent) && ast.IsVariableDeclarationList(parent.Parent) {
+				facts.constant = false
+			}
+		}
+	})
 }
 
 // getBinding is TSTransformer/util/evaluation/facts.ts getBinding.

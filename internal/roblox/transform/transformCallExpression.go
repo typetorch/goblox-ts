@@ -67,10 +67,12 @@ func transformCallExpressionInner(state *TransformState, prereqs *Prereqs, node 
 	args := ensureTransformOrder(state, argsPrereqs, nodeArguments, nil)
 	fixVoidArgumentsForRobloxFunctions(state, expType, args, nodeArguments)
 
-	if !effectsCommute(getEffects(expression), getStatementsEffects(argsPrereqs.Statements)) {
-		expression = prereqs.PushToVar(expression, "fn")
+	if argsPrereqs.Statements.IsNonEmpty() {
+		if !effectsCommute(getEffects(expression), getStatementsEffects(argsPrereqs.Statements)) {
+			expression = prereqs.PushToVar(expression, "fn")
+		}
+		prereqs.PushList(argsPrereqs.Statements)
 	}
-	prereqs.PushList(argsPrereqs.Statements)
 
 	if isMethodFromType(state, node.Expression(), expType) {
 		// direct calls have no receiver, but the implementation still expects its slot
@@ -108,6 +110,22 @@ func createOrderedPropertyCall(
 		tryMarkBuiltinMember(state, source, expression)
 		return expression
 	}
+	if prereqStatements.IsEmpty() {
+		if method && keyExpression == nil && luau.IsValidIdentifier(keyName) {
+			methodArgs := make([]luau.Node, len(args))
+			for i, arg := range args {
+				methodArgs[i] = arg
+			}
+			return luau.Create(&luau.MethodCallExpression{
+				Expression: convertToIndexableExpression(base),
+				Name:       keyName,
+				Args:       luau.MakeList(methodArgs...),
+			})
+		}
+		if !method {
+			return luau.Call(property(), args...)
+		}
+	}
 	prereqEffects := getStatementsEffects(prereqStatements)
 	name, hasName := keyName, keyExpression == nil
 	if !hasName {
@@ -117,14 +135,18 @@ func createOrderedPropertyCall(
 	}
 	stableMethod := method && isStableBuiltinMember(state, source)
 	var callee luau.IndexableExpression = property()
-	lookupEffects := getEffects(callee)
-	captureCallee := !effectsCommute(lookupEffects, prereqEffects)
+	var lookupEffects *EvaluationEffects
+	captureCallee := false
+	if prereqEffects != NO_EFFECTS {
+		lookupEffects = getEffects(callee)
+		captureCallee = !effectsCommute(lookupEffects, prereqEffects)
+	}
 	if method &&
 		hasName &&
 		luau.IsValidIdentifier(name) &&
 		(stableMethod || (!captureCallee && keyExpression == nil)) {
 		// a stable method lookup can stay inline even when its receiver needs a snapshot
-		if stableMethod && !effectsCommute(getEffects(base), prereqEffects) {
+		if stableMethod && prereqEffects != NO_EFFECTS && !effectsCommute(getEffects(base), prereqEffects) {
 			base = prereqs.PushToVar(base, "self")
 		}
 		prereqs.PushList(prereqStatements)
@@ -137,6 +159,9 @@ func createOrderedPropertyCall(
 			Name:       name,
 			Args:       luau.MakeList(methodArgs...),
 		})
+	}
+	if lookupEffects == nil {
+		lookupEffects = getEffects(callee)
 	}
 	// an explicit self argument must denote the receiver from before the lookup
 	if method &&

@@ -325,6 +325,27 @@ func (p *ParsedCommandLine) TypeAcquisition() *core.TypeAcquisition {
 }
 
 // All file names matched by files, include, and exclude patterns
+// WithFileNamesAndCheckers (goblox) returns a shallow clone of p with replaced FileNames and
+// optional checker count override (when checkers > 0), used for incremental mini-programs.
+func (p *ParsedCommandLine) WithFileNamesAndCheckers(fileNames []string, checkers int) *ParsedCommandLine {
+	parsedConfig := *p.ParsedConfig
+	parsedConfig.FileNames = fileNames
+	if checkers > 0 && parsedConfig.CompilerOptions != nil {
+		opts := *parsedConfig.CompilerOptions
+		c := checkers
+		opts.Checkers = &c
+		parsedConfig.CompilerOptions = &opts
+	}
+	return &ParsedCommandLine{
+		ParsedConfig:        &parsedConfig,
+		ConfigFile:          p.ConfigFile,
+		Errors:              p.Errors,
+		Raw:                 p.Raw,
+		CompileOnSave:       p.CompileOnSave,
+		comparePathsOptions: p.comparePathsOptions,
+	}
+}
+
 func (p *ParsedCommandLine) FileNames() []string {
 	return p.ParsedConfig.FileNames
 }

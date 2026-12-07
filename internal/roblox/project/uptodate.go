@@ -9,9 +9,14 @@ package project
 import (
 	"bytes"
 	"cmp"
+	"context"
+	"encoding/hex"
+	"io"
 	"os"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/microsoft/typescript-go/internal/core"
 	"github.com/microsoft/typescript-go/internal/execute/incremental"
@@ -20,6 +25,7 @@ import (
 	"github.com/microsoft/typescript-go/internal/roblox/transform"
 	"github.com/microsoft/typescript-go/internal/tspath"
 	"github.com/microsoft/typescript-go/internal/vfs"
+	"github.com/zeebo/xxh3"
 )
 
 // upToDateState is what the last good build saves for tryUpToDate.
@@ -40,8 +46,9 @@ type upToDateState struct {
 }
 
 type upToDateInput struct {
-	FileName string `json:"fileName"`
-	Hash     string `json:"hash"`
+	FileName string       `json:"fileName"`
+	Hash     string       `json:"hash"`
+	Stat     fileStatMeta `json:"stat,omitzero"`
 }
 
 type upToDateSource struct {
@@ -95,7 +102,12 @@ func (b *incrementalBuild) upToDateState(state *incrementalState) *upToDateState
 	wg := core.NewWorkGroup(false)
 	for i, file := range files {
 		wg.Queue(func() {
-			result.Inputs[i] = upToDateInput{FileName: file.FileName(), Hash: incremental.ComputeHash(file.Text(), false)}
+			if pre, ok := b.precomputedInputs[file.FileName()]; ok {
+				result.Inputs[i] = pre
+				return
+			}
+			stat, _ := readFileStatMeta(file.FileName())
+			result.Inputs[i] = upToDateInput{FileName: file.FileName(), Hash: incremental.ComputeHash(file.Text(), false), Stat: stat}
 		})
 	}
 	wg.RunAndWait()
@@ -163,8 +175,8 @@ func packageFiles(inputs []upToDateInput) []upToDateInput {
 	wg := core.NewWorkGroup(false)
 	for i := range files {
 		wg.Queue(func() {
-			if text, err := os.ReadFile(files[i].FileName); err == nil {
-				files[i].Hash = incremental.ComputeHash(string(text), false)
+			if h, ok := hashOSFile(files[i].FileName); ok {
+				files[i].Hash = h
 			}
 		})
 	}
@@ -193,7 +205,7 @@ func listTypeRoots(options *core.CompilerOptions, cwd string) []typeRootListing 
 // program from what the last good build saved: the same key, root files, type root folders, program files and
 // outputs. Then it reports and writes what the no-change build with the program would. ok is false when it can't
 // tell, and then it did nothing: the build goes on as without it.
-func tryUpToDate(fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData, configPaths map[string]bool, opts BuildOptions) (result *EmitResult, ok bool, err error) {
+func tryUpToDate(ctx context.Context, fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData, configPaths map[string]bool, opts BuildOptions) (result *EmitResult, ok bool, err error) {
 	session := opts.Incremental
 	compilerOptions := loaded.config.CompilerOptions()
 	// a watch session has a program to compare with, and its own state
@@ -250,8 +262,15 @@ func tryUpToDate(fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData, c
 	}) {
 		return nil, false, nil
 	}
-	if !sameInputs(fs, saved.Inputs) || !slices.Equal(saved.PackageFiles, packageFiles(saved.Inputs)) || !upToDateOutputs(saved, cache.Files, pathTranslator, compilerOptions) {
+	changedInputs, missingInput := diffInputs(fs, saved.Inputs)
+	if missingInput || len(changedInputs) > 16 {
 		return nil, false, nil
+	}
+	if !slices.Equal(saved.PackageFiles, packageFiles(saved.Inputs)) || !upToDateOutputs(saved, cache.Files, pathTranslator, compilerOptions) {
+		return nil, false, nil
+	}
+	if len(changedInputs) > 0 {
+		return tryIncrementalMiniBuild(ctx, fs, loaded, data, opts, pathTranslator, outputs, cachePath, body, entries, changedInputs)
 	}
 
 	// compileFilesPrinting's no-change build, then the end of build
@@ -274,36 +293,107 @@ func tryUpToDate(fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData, c
 	return result, true, nil
 }
 
-// sameInputs reports whether every input still has the text it had, read as the program reads it.
-func sameInputs(fs vfs.FS, inputs []upToDateInput) bool {
-	same := make([]bool, len(inputs))
+var hashBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+// hashOSFile hashes the file at path with xxh3.Hash128 using a pooled byte buffer (zero string copy).
+func hashOSFile(path string) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	bp := hashBufPool.Get().(*[]byte)
+	defer hashBufPool.Put(bp)
+	buf := *bp
+	h := xxh3.New()
+	for {
+		n, readErr := f.Read(buf)
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return "", false
+		}
+	}
+	sum := h.Sum128().Bytes()
+	return hex.EncodeToString(sum[:]), true
+}
+
+// diffInputs returns the input files whose text hash changed and whether any input could not be read.
+func diffInputs(fs vfs.FS, inputs []upToDateInput) (changed []string, missing bool) {
+	// 0 = unchanged, 1 = changed, 2 = missing/unreadable
+	status := make([]uint8, len(inputs))
+	nowNano := time.Now().UnixNano()
+	useOS := isRealOSFS(fs)
 	wg := core.NewWorkGroup(false)
 	for i, input := range inputs {
 		wg.Queue(func() {
+			if useOS {
+				if input.Stat.matchesUnracy(input.FileName, nowNano) {
+					return
+				}
+				if !isCompatRewrittenPath(input.FileName) {
+					if h, ok := hashOSFile(input.FileName); ok {
+						if h != input.Hash {
+							status[i] = 1
+						}
+						return
+					}
+				}
+			}
 			text, ok := fs.ReadFile(input.FileName)
-			same[i] = ok && incremental.ComputeHash(text, false) == input.Hash
+			if !ok {
+				status[i] = 2
+				return
+			}
+			if incremental.ComputeHash(text, false) != input.Hash {
+				status[i] = 1
+			}
 		})
 	}
 	wg.RunAndWait()
-	return !slices.Contains(same, false)
+	for i, st := range status {
+		if st == 2 {
+			return nil, true
+		}
+		if st == 1 {
+			changed = append(changed, inputs[i].FileName)
+		}
+	}
+	return changed, false
 }
 
 // upToDateOutputs is staleOutputs without the program: whether every compiled file's outputs are what the last
 // good build wrote.
 func upToDateOutputs(saved *upToDateState, files map[string]*incrementalFile, pathTranslator *rojo.PathTranslator, options *core.CompilerOptions) bool {
 	declarationMaps := options.GetAreDeclarationMapsEnabled()
-	isStale := func(path string, hash string) bool {
-		text, err := os.ReadFile(path)
-		return err != nil || hash == "" || incremental.ComputeHash(string(text), false) != hash
+	nowNano := time.Now().UnixNano()
+	isStale := func(path string, hash string, stat fileStatMeta) bool {
+		if hash == "" {
+			return true
+		}
+		if stat.matchesUnracy(path, nowNano) {
+			return false
+		}
+		h, ok := hashOSFile(path)
+		return !ok || h != hash
 	}
 	stale := make([]bool, len(saved.SourceFiles))
 	wg := core.NewWorkGroup(false)
 	for i, source := range saved.SourceFiles {
 		entry := files[source.FileName]
 		wg.Queue(func() {
-			stale[i] = isStale(pathTranslator.GetOutputPath(source.FileName), entry.OutputHash)
+			stale[i] = isStale(pathTranslator.GetOutputPath(source.FileName), entry.OutputHash, entry.OutputStat)
 			if !stale[i] && source.Declaration != "" {
-				stale[i] = isStale(source.Declaration, entry.DtsHash) || declarationMaps && isStale(source.Declaration+".map", entry.DtsMapHash)
+				stale[i] = isStale(source.Declaration, entry.DtsHash, entry.DtsStat) || declarationMaps && isStale(source.Declaration+".map", entry.DtsMapHash, entry.DtsMapStat)
 			}
 		})
 	}

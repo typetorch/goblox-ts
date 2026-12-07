@@ -97,6 +97,7 @@ type incrementalState struct {
 	proxy    *incremental.Program
 	// files has an entry for every compiled file, by file name
 	files           map[string]*incrementalFile
+	symbols         map[string]*fileSymbolInfo
 	rojoFingerprint string
 	rojoWarnings    []string
 	// rojoConfigFiles are the Rojo project files of the build (watch mode only: not in the cache file)
@@ -108,15 +109,19 @@ type incrementalFile struct {
 	// Printed is the plugins' output, when they changed the file (Reprinted). The cache file has only its hash,
 	// PrintedHash: the text is in a blob of the build's blob directory, read when plugin work needs it (printed).
 	// Without a blob directory the text is in the cache file.
-	Printed     string `json:"printed,omitzero"`
-	PrintedHash string `json:"printedHash,omitzero"`
-	Reprinted   bool   `json:"reprinted,omitzero"`
+	Printed     string       `json:"printed,omitzero"`
+	PrintedHash string       `json:"printedHash,omitzero"`
+	PrintedStat fileStatMeta `json:"printedStat,omitzero"`
+	Reprinted   bool         `json:"reprinted,omitzero"`
 	// printedLoaded is whether Printed has the text of PrintedHash
 	printedLoaded bool
-	OutputHash    string `json:"outputHash"`
+	OutputHash    string       `json:"outputHash"`
+	OutputStat    fileStatMeta `json:"outputStat,omitzero"`
 	// DtsHash and DtsMapHash are the hashes of its declaration outputs, when the build emits them
-	DtsHash    string `json:"dtsHash,omitzero"`
-	DtsMapHash string `json:"dtsMapHash,omitzero"`
+	DtsHash    string       `json:"dtsHash,omitzero"`
+	DtsStat    fileStatMeta `json:"dtsStat,omitzero"`
+	DtsMapHash string       `json:"dtsMapHash,omitzero"`
+	DtsMapStat fileStatMeta `json:"dtsMapStat,omitzero"`
 	// Clean is false when the file had diagnostics, which the next build has to report again
 	Clean bool `json:"clean,omitzero"`
 }
@@ -145,6 +150,22 @@ type incrementalBuild struct {
 	rojoFingerprint string
 	rojoWarnings    []string
 	rojoConfigFiles []string
+
+	// symbol-level export signatures and .d.ts stubs collected during this build
+	symMu             sync.Mutex
+	newOrigExports    map[string]*fileExportSig
+	newProxyExports   map[string]*fileExportSig
+	newOrigDts        map[string]string
+	newProxyDts       map[string]string
+	dirtyOrigPaths    map[tspath.Path]bool
+	precomputedInputs map[string]upToDateInput
+	precomputedMeta   map[string]precomputedFileMeta
+}
+
+type precomputedFileMeta struct {
+	imports         map[string]*fileImportUsage
+	needsFullSource bool
+	affectsGlobal   bool
 }
 
 // incrementalEligible is false for what the state can't describe. KeepGoing writes the good files of a
@@ -177,6 +198,17 @@ func incrementalCachePath(buildInfoPath string) string {
 	return strings.TrimSuffix(buildInfoPath, extension) + ".goblox" + extension
 }
 
+// incrementalSymbolsPath is the sibling file for symbol-level export/import metadata
+// (out/tsconfig.goblox.symbols.tsbuildinfo), kept separate so no-change builds (tryUpToDate)
+// skip reading and checksumming it.
+func incrementalSymbolsPath(cachePath string) string {
+	if cachePath == "" {
+		return ""
+	}
+	extension := nodepath.Extname(cachePath)
+	return strings.TrimSuffix(cachePath, extension) + ".symbols" + extension
+}
+
 // WaitForSave waits for the save a Background build left running.
 func (s *IncrementalSession) WaitForSave() {
 	s.saving.Wait()
@@ -188,6 +220,7 @@ func (s *IncrementalSession) Forget() {
 	s.state = nil
 	if s.cachePath != "" {
 		_ = os.Remove(s.cachePath)
+		_ = os.Remove(incrementalSymbolsPath(s.cachePath))
 	}
 }
 
@@ -234,9 +267,16 @@ func (s *IncrementalSession) begin(fs vfs.FS, loaded *loadedConfig, data *transf
 func staleOutputs(state *incrementalState, pathTranslator *rojo.PathTranslator, program *compiler.Program, sourceFiles []*ast.SourceFile) map[string]bool {
 	options := program.Options()
 	declarationMaps := options.GetAreDeclarationMapsEnabled()
-	isStale := func(path string, hash string) bool {
-		text, err := os.ReadFile(path)
-		return err != nil || hash == "" || incremental.ComputeHash(string(text), false) != hash
+	nowNano := time.Now().UnixNano()
+	isStale := func(path string, hash string, stat fileStatMeta) bool {
+		if hash == "" {
+			return true
+		}
+		if stat.matchesUnracy(path, nowNano) {
+			return false
+		}
+		h, ok := hashOSFile(path)
+		return !ok || h != hash
 	}
 	stale := make([]bool, len(sourceFiles))
 	wg := core.NewWorkGroup(false)
@@ -246,10 +286,10 @@ func staleOutputs(state *incrementalState, pathTranslator *rojo.PathTranslator, 
 			continue
 		}
 		wg.Queue(func() {
-			stale[i] = isStale(pathTranslator.GetOutputPath(sourceFile.FileName()), entry.OutputHash)
+			stale[i] = isStale(pathTranslator.GetOutputPath(sourceFile.FileName()), entry.OutputHash, entry.OutputStat)
 			if !stale[i] && pathTranslator.Declaration {
 				declarationPath := declarationOutputPath(program, sourceFile.FileName())
-				stale[i] = isStale(declarationPath, entry.DtsHash) || declarationMaps && isStale(declarationPath+".map", entry.DtsMapHash)
+				stale[i] = isStale(declarationPath, entry.DtsHash, entry.DtsStat) || declarationMaps && isStale(declarationPath+".map", entry.DtsMapHash, entry.DtsMapStat)
 			}
 		})
 	}
@@ -302,9 +342,58 @@ func (b *incrementalBuild) checkRojo(rojoResolver *rojo.RojoResolver, pkgRojoRes
 	}
 }
 
-func (b *incrementalBuild) newProgram(ctx context.Context, program *compiler.Program, old *incremental.Program) *incremental.Program {
+func (b *incrementalBuild) newProgram(ctx context.Context, program *compiler.Program, old *incremental.Program, isProxy bool) *incremental.Program {
 	state := incremental.NewProgram(program, old, nil, nil, false)
 	state.SetSignatureSalt(decoratorText)
+	state.SetOnDtsEmit(func(file *ast.SourceFile, dtsText string, hasDiag bool) {
+		sig := computeExportSig(file.FileName(), dtsText, hasDiag, decoratorText(file))
+		b.symMu.Lock()
+		if isProxy {
+			if b.newProxyExports == nil {
+				b.newProxyExports = map[string]*fileExportSig{}
+				b.newProxyDts = map[string]string{}
+			}
+			b.newProxyExports[file.FileName()] = sig
+			if !hasDiag && dtsText != "" {
+				b.newProxyDts[file.FileName()] = dtsText
+			}
+		} else {
+			if b.newOrigExports == nil {
+				b.newOrigExports = map[string]*fileExportSig{}
+				b.newOrigDts = map[string]string{}
+			}
+			b.newOrigExports[file.FileName()] = sig
+			if !hasDiag && dtsText != "" {
+				b.newOrigDts[file.FileName()] = dtsText
+			}
+		}
+		b.symMu.Unlock()
+	})
+	if b.old != nil && len(b.old.symbols) > 0 {
+		state.SetDependentFilter(func(changedPath tspath.Path, dependentPath tspath.Path) bool {
+			changedFile := program.GetSourceFileByPath(changedPath)
+			depFile := program.GetSourceFileByPath(dependentPath)
+			if changedFile == nil || depFile == nil {
+				return true
+			}
+			oldChanged := b.old.symbols[changedFile.FileName()]
+			oldDep := b.old.symbols[depFile.FileName()]
+			if oldChanged == nil || oldDep == nil {
+				return true
+			}
+			var oldSig, newSig *fileExportSig
+			b.symMu.Lock()
+			if isProxy {
+				oldSig = oldChanged.ProxyExports
+				newSig = b.newProxyExports[changedFile.FileName()]
+			} else {
+				oldSig = oldChanged.OrigExports
+				newSig = b.newOrigExports[changedFile.FileName()]
+			}
+			b.symMu.Unlock()
+			return isDependentAffectedByExportDiff(oldSig, newSig, oldDep.Imports[changedFile.FileName()])
+		})
+	}
 	state.CollectAffectedFiles(ctx)
 	return state
 }
@@ -315,7 +404,7 @@ func (b *incrementalBuild) pluginWork(ctx context.Context, program *compiler.Pro
 	if b.old != nil {
 		old = b.old.original
 	}
-	b.original = b.newProgram(ctx, program, old)
+	b.original = b.newProgram(ctx, program, old, false)
 	printedTexts := b.loadPrintedTexts(sourceFiles)
 	files := make([]*ast.SourceFile, 0, len(sourceFiles))
 	reused := map[string]string{}
@@ -417,7 +506,7 @@ func (b *incrementalBuild) filesToProcess(ctx context.Context, proxyProgram *com
 	if b.old != nil {
 		old = b.old.proxy
 	}
-	b.proxy = b.newProgram(ctx, proxyProgram, old)
+	b.proxy = b.newProgram(ctx, proxyProgram, old, true)
 	if b.old == nil || len(configDiagnostics) > 0 {
 		b.blocked = b.blocked || len(configDiagnostics) > 0
 		return sourceFiles, proxyFiles
@@ -464,10 +553,69 @@ func (b *incrementalBuild) unchangedOutput(fileName string, source string) bool 
 	return entry != nil && entry.OutputHash == incremental.ComputeHash(source, false)
 }
 
+// prepareBeforeEvict precomputes input hashes/stats and import/macro metadata before replaced
+// original ASTs are dropped or proxy ASTs are evicted during checkAndTransformFiles.
+func (b *incrementalBuild) prepareBeforeEvict(program *compiler.Program, proxyProgram *compiler.Program, allSourceFiles []*ast.SourceFile, evictAllProxy bool) {
+	if program == nil {
+		return
+	}
+	var inputFiles []*ast.SourceFile
+	var metaFiles []*ast.SourceFile
+	if evictAllProxy {
+		for _, sf := range program.GetSourceFiles() {
+			if !sf.IsDeclarationFile || (proxyProgram != nil && proxyProgram.GetSourceFileByPath(sf.Path()) != sf) {
+				inputFiles = append(inputFiles, sf)
+			}
+		}
+		metaFiles = allSourceFiles
+	} else if proxyProgram != nil && program != proxyProgram {
+		for _, sf := range program.GetSourceFiles() {
+			if proxyProgram.GetSourceFileByPath(sf.Path()) != sf {
+				inputFiles = append(inputFiles, sf)
+				metaFiles = append(metaFiles, sf)
+			}
+		}
+	}
+	if len(inputFiles) == 0 && len(metaFiles) == 0 {
+		return
+	}
+	inputs := make([]upToDateInput, len(inputFiles))
+	metas := make([]precomputedFileMeta, len(metaFiles))
+	wg := core.NewWorkGroup(false)
+	for i, sf := range inputFiles {
+		wg.Queue(func() {
+			stat, _ := readFileStatMeta(sf.FileName())
+			inputs[i] = upToDateInput{FileName: sf.FileName(), Hash: incremental.ComputeHash(sf.Text(), false), Stat: stat}
+		})
+	}
+	for i, sf := range metaFiles {
+		wg.Queue(func() {
+			metas[i] = precomputedFileMeta{
+				imports:         extractImportUsage(program, sf),
+				needsFullSource: fileNeedsFullSource(sf),
+				affectsGlobal:   incremental.AffectsGlobalScope(sf),
+			}
+		})
+	}
+	wg.RunAndWait()
+	if b.precomputedInputs == nil {
+		b.precomputedInputs = make(map[string]upToDateInput, len(inputFiles))
+	}
+	for i, sf := range inputFiles {
+		b.precomputedInputs[sf.FileName()] = inputs[i]
+	}
+	if b.precomputedMeta == nil {
+		b.precomputedMeta = make(map[string]precomputedFileMeta, len(metaFiles))
+	}
+	for i, sf := range metaFiles {
+		b.precomputedMeta[sf.FileName()] = metas[i]
+	}
+}
+
 // commit makes this build the last good state. processed and results are the parallel lists of the files
 // this build compiled.
-func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program, proxyProgram *compiler.Program, sourceFiles []*ast.SourceFile, transformed map[string]string, processed []*ast.SourceFile, results []*fileResult, declarationWrites []declarationWrite) {
-	if b.blocked || len(proxyProgram.GetGlobalDiagnostics(ctx)) > 0 {
+func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program, proxyProgram *compiler.Program, sourceFiles []*ast.SourceFile, transformed map[string]string, processed []*ast.SourceFile, results []*fileResult, declarationWrites []declarationWrite, hasGlobalDiagnostics bool) {
+	if b.blocked || hasGlobalDiagnostics {
 		return
 	}
 	state := &incrementalState{
@@ -487,8 +635,11 @@ func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program
 		}
 		if old := b.old; old != nil && old.files[fileName] != nil {
 			entry.OutputHash = old.files[fileName].OutputHash
+			entry.OutputStat = old.files[fileName].OutputStat
 			entry.DtsHash = old.files[fileName].DtsHash
+			entry.DtsStat = old.files[fileName].DtsStat
 			entry.DtsMapHash = old.files[fileName].DtsMapHash
+			entry.DtsMapStat = old.files[fileName].DtsMapStat
 		}
 		state.files[fileName] = entry
 	}
@@ -502,16 +653,31 @@ func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program
 
 	// the proxy's clean files are the ones compiled without a diagnostic, and whatever is not compiled
 	isProcessed := make(map[*ast.SourceFile]bool, len(processed))
+	declMaps := proxyProgram.Options().GetAreDeclarationMapsEnabled()
+	statWG := core.NewWorkGroup(false)
 	for i, file := range processed {
 		isProcessed[file] = true
 		entry := state.files[file.FileName()]
 		entry.OutputHash = incremental.ComputeHash(results[i].source, false)
+		outPath := b.pathTranslator.GetOutputPath(file.FileName())
+		var declPath string
 		if declarationHashes != nil {
 			// a missing hash makes the output stale for the next build
-			declarationPath := declarationOutputPath(proxyProgram, file.FileName())
-			entry.DtsHash = declarationHashes[declarationPath]
-			entry.DtsMapHash = declarationHashes[declarationPath+".map"]
+			declPath = declarationOutputPath(proxyProgram, file.FileName())
+			entry.DtsHash = declarationHashes[declPath]
+			entry.DtsMapHash = declarationHashes[declPath+".map"]
 		}
+		statWG.Queue(func() {
+			entry.OutputStat, _ = readFileStatMeta(outPath)
+			if declPath != "" {
+				if entry.DtsHash != "" {
+					entry.DtsStat, _ = readFileStatMeta(declPath)
+				}
+				if declMaps && entry.DtsMapHash != "" {
+					entry.DtsMapStat, _ = readFileStatMeta(declPath + ".map")
+				}
+			}
+		})
 		if len(results[i].preEmitDiagnostics) == 0 && len(results[i].transformDiagnostics) == 0 {
 			b.proxy.MarkClean(file)
 		} else {
@@ -519,6 +685,7 @@ func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program
 			entry.Clean = false
 		}
 	}
+	statWG.RunAndWait()
 	for _, file := range proxyProgram.GetSourceFiles() {
 		if !isProcessed[file] && state.files[file.FileName()] == nil {
 			b.proxy.MarkClean(file)
@@ -533,36 +700,95 @@ func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program
 
 	if b.session.Background {
 		ctx = context.WithoutCancel(ctx)
-		b.session.saving.Go(func() { b.save(ctx, proxyProgram, state) })
+		b.session.saving.Go(func() { b.save(ctx, program, proxyProgram, sourceFiles, isProcessed, state) })
 	} else {
-		b.save(ctx, proxyProgram, state)
+		b.save(ctx, program, proxyProgram, sourceFiles, isProcessed, state)
 	}
 }
 
-// computeOriginalSignatures computes the original program's d.ts signatures once the plugins are done with its
-// checkers, so that the checkers can be released before the proxy program is checked.
-func (b *incrementalBuild) computeOriginalSignatures(ctx context.Context) {
-	if b.original != nil {
-		b.original.ComputeMissingSignatures(ctx)
+// computeOriginalSignatures computes the original program's d.ts signatures for reprinted files and their
+// dependents once the plugins are done with its checkers, so the checkers can be released before the proxy
+// program is checked. Untouched non-dirty files copy their identical signature from the proxy program in save.
+func (b *incrementalBuild) computeOriginalSignatures(ctx context.Context, transformed map[string]string) {
+	if b.original == nil {
+		return
 	}
+	if len(transformed) == 0 {
+		return
+	}
+	dirtyRoots := make(map[tspath.Path]bool, len(transformed))
+	for fileName := range transformed {
+		if sf := b.program.GetSourceFile(fileName); sf != nil {
+			dirtyRoots[sf.Path()] = true
+		}
+	}
+	b.dirtyOrigPaths = dirtyRoots
+	b.original.ComputeMissingSignaturesInClosure(ctx, dirtyRoots)
 }
 
 // save computes the d.ts signatures the next build compares with, writes the cache and keeps the state.
-func (b *incrementalBuild) save(ctx context.Context, proxyProgram *compiler.Program, state *incrementalState) {
-	var wg sync.WaitGroup
-	if b.original != nil && b.original.GetProgram() != proxyProgram {
-		wg.Go(func() {
-			b.original.ComputeMissingSignatures(ctx)
-		})
-	}
+func (b *incrementalBuild) save(ctx context.Context, program *compiler.Program, proxyProgram *compiler.Program, sourceFiles []*ast.SourceFile, isProcessed map[*ast.SourceFile]bool, state *incrementalState) {
 	b.proxy.ComputeMissingSignatures(ctx)
-	wg.Wait()
+	if b.original != nil && b.original.GetProgram() != proxyProgram {
+		b.original.CopyIdenticalSignatures(b.proxy)
+		b.original.ComputeMissingSignatures(ctx)
+	}
+
+	// Assemble symbol-level metadata and collect newly emitted .d.ts stub blobs.
+	symbols := make(map[string]*fileSymbolInfo, len(sourceFiles))
+	dtsBlobs := map[string]string{}
+	b.symMu.Lock()
+	for _, origFile := range sourceFiles {
+		fileName := origFile.FileName()
+		var sym fileSymbolInfo
+		if b.old != nil && b.old.symbols != nil && b.old.symbols[fileName] != nil {
+			sym = *b.old.symbols[fileName]
+		}
+		proxyFile := proxyProgram.GetSourceFile(fileName)
+		if pre, ok := b.precomputedMeta[fileName]; ok {
+			sym.Imports = pre.imports
+			sym.NeedsFullSource = pre.needsFullSource
+			sym.AffectsGlobal = pre.affectsGlobal
+		} else if isProcessed[proxyFile] || sym.Imports == nil && len(origFile.Imports()) > 0 || (b.old == nil || b.old.symbols == nil || b.old.symbols[fileName] == nil) {
+			sym.Imports = extractImportUsage(program, origFile)
+			sym.NeedsFullSource = fileNeedsFullSource(origFile)
+			sym.AffectsGlobal = incremental.AffectsGlobalScope(origFile)
+		}
+		if exp, ok := b.newProxyExports[fileName]; ok {
+			sym.ProxyExports = exp
+		}
+		if dts, ok := b.newProxyDts[fileName]; ok {
+			h := incremental.ComputeHash(dts, false)
+			sym.ProxyDtsHash = h
+			dtsBlobs[h] = dts
+		}
+		if exp, ok := b.newOrigExports[fileName]; ok {
+			sym.OrigExports = exp
+		} else if b.original != nil && proxyFile == origFile && sym.ProxyExports != nil && (b.dirtyOrigPaths == nil || !b.dirtyOrigPaths[origFile.Path()]) {
+			if sym.OrigExports == nil || b.newProxyExports[fileName] != nil {
+				sym.OrigExports = sym.ProxyExports
+			}
+		}
+		if dts, ok := b.newOrigDts[fileName]; ok {
+			h := incremental.ComputeHash(dts, false)
+			sym.OrigDtsHash = h
+			dtsBlobs[h] = dts
+		} else if b.original != nil && proxyFile == origFile && sym.ProxyDtsHash != "" && (b.dirtyOrigPaths == nil || !b.dirtyOrigPaths[origFile.Path()]) {
+			if sym.OrigDtsHash == "" || b.newProxyDts[fileName] != "" {
+				sym.OrigDtsHash = sym.ProxyDtsHash
+			}
+		}
+		symbols[fileName] = &sym
+	}
+	b.symMu.Unlock()
+	state.symbols = symbols
 
 	if b.cachePath != "" {
-		if err := writeIncrementalCache(b.cachePath, b.blobDir, b.session, state, b.original, b.proxy, b.upToDateState(state)); err != nil {
+		if err := writeIncrementalCache(b.cachePath, b.blobDir, b.session, state, b.original, b.proxy, b.upToDateState(state), dtsBlobs); err != nil {
 			// the next build compiles everything, as without a cache
 			LogService.WriteLineIfVerbose("incremental: could not write the cache: " + err.Error())
 			_ = os.Remove(b.cachePath)
+			_ = os.Remove(incrementalSymbolsPath(b.cachePath))
 		}
 	}
 
@@ -696,6 +922,7 @@ type incrementalCache struct {
 	Original        json.Value                  `json:"original,omitzero"`
 	Proxy           json.Value                  `json:"proxy"`
 	Files           map[string]*incrementalFile `json:"files"`
+	Symbols         map[string]*fileSymbolInfo  `json:"symbols,omitzero"`
 	RojoFingerprint string                      `json:"rojoFingerprint"`
 	RojoWarnings    []string                    `json:"rojoWarnings,omitzero"`
 	// UpToDate is what the next one-shot build needs to tell, without a program, that nothing changed
@@ -712,18 +939,30 @@ func incrementalBlobDir(data *transform.ProjectData, cachePath string) string {
 	return nodepath.Join(data.NodeModulesPath, ".cache", "goblox", hex.EncodeToString(sum[:8]))
 }
 
-func writeIncrementalCache(path string, blobDir string, session *IncrementalSession, state *incrementalState, original *incremental.Program, proxy *incremental.Program, upToDate *upToDateState) error {
+// incrementalDtsBlobDir is the sibling directory for cached .d.ts stub blobs (node_modules/.cache/goblox-dts/<cache>),
+// kept separate from blobDir so node_modules/.cache/goblox/<cache> contains only plugin-printed blobs.
+func incrementalDtsBlobDir(blobDir string) string {
+	if blobDir == "" {
+		return ""
+	}
+	return nodepath.Join(nodepath.Dirname(nodepath.Dirname(blobDir)), "goblox-dts", nodepath.Basename(blobDir))
+}
+
+func writeIncrementalCache(path string, blobDir string, session *IncrementalSession, state *incrementalState, original *incremental.Program, proxy *incremental.Program, upToDate *upToDateState, dtsBlobs map[string]string) error {
 	var files map[string]*incrementalFile
 	if blobDir != "" {
-		if err := writePrintedBlobs(blobDir, session, state); err != nil {
+		if err := writePrintedBlobs(blobDir, session, state, dtsBlobs); err != nil {
 			return err
 		}
-		// the texts stay in the blobs
+		// the texts stay in the blobs; record stat metadata for fast validation in incremental mini-builds
 		files = make(map[string]*incrementalFile, len(state.files))
 		for fileName, entry := range state.files {
-			if entry.Printed != "" {
+			if entry.Printed != "" || entry.PrintedHash != "" {
 				stored := *entry
 				stored.Printed = ""
+				if stored.PrintedHash != "" {
+					stored.PrintedStat, _ = readFileStatMeta(nodepath.Join(blobDir, stored.PrintedHash))
+				}
 				entry = &stored
 			}
 			files[fileName] = entry
@@ -759,7 +998,43 @@ func writeIncrementalCache(path string, blobDir string, session *IncrementalSess
 	if err != nil {
 		return err
 	}
+	if err := writeIncrementalSymbols(path, state.key, state.symbols); err != nil {
+		return err
+	}
 	return writeIncrementalCacheBody(path, body)
+}
+
+type incrementalSymbolsFile struct {
+	Key     string                     `json:"key"`
+	Symbols map[string]*fileSymbolInfo `json:"symbols"`
+}
+
+func writeIncrementalSymbols(cachePath string, key string, symbols map[string]*fileSymbolInfo) error {
+	symPath := incrementalSymbolsPath(cachePath)
+	if symPath == "" {
+		return nil
+	}
+	body, err := json.Marshal(&incrementalSymbolsFile{Key: key, Symbols: symbols}, json.Deterministic(true))
+	if err != nil {
+		return err
+	}
+	return writeIncrementalCacheBody(symPath, body)
+}
+
+func readIncrementalSymbols(cachePath string, key string) map[string]*fileSymbolInfo {
+	symPath := incrementalSymbolsPath(cachePath)
+	if symPath == "" {
+		return nil
+	}
+	body, err := readIncrementalCacheBody(symPath)
+	if err != nil {
+		return nil
+	}
+	var sf incrementalSymbolsFile
+	if json.Unmarshal(body, &sf) != nil || sf.Key != key {
+		return nil
+	}
+	return sf.Symbols
 }
 
 // writeIncrementalCacheBody writes the cache file with body, through a temporary file.
@@ -782,24 +1057,20 @@ func writeIncrementalCacheBody(path string, body []byte) error {
 	return nil
 }
 
-// writePrintedBlobs writes the printed texts of state to blobDir, one file per text named by its hash, unless the
-// session knows the blob is there, then deletes the blobs no entry refers to once they outnumber the live ones.
-func writePrintedBlobs(blobDir string, session *IncrementalSession, state *incrementalState) error {
-	live := make(map[string]bool, len(state.files))
+// writePrintedBlobs writes the printed texts of state to blobDir and cached .d.ts stubs to the sibling
+// dts blob directory, one file per text named by its hash, unless the session knows the blob is there,
+// then deletes unreferenced blobs in each directory once they outnumber the live ones 2:1.
+func writePrintedBlobs(blobDir string, session *IncrementalSession, state *incrementalState, dtsBlobs map[string]string) error {
+	livePrinted := make(map[string]bool, len(state.files))
+	liveDts := make(map[string]bool, len(state.symbols)*2)
+	dtsDir := incrementalDtsBlobDir(blobDir)
 	var errs []error
 	var mu sync.Mutex
 	wg := core.NewWorkGroup(false)
-	for _, entry := range state.files {
-		if entry.PrintedHash == "" || live[entry.PrintedHash] {
-			continue
-		}
-		live[entry.PrintedHash] = true
-		if !entry.printedLoaded {
-			continue
-		}
-		blob := nodepath.Join(blobDir, entry.PrintedHash)
+	queueWrite := func(dir string, name string, text string) {
+		blob := nodepath.Join(dir, name)
 		if session.knownBlob(blob) {
-			continue
+			return
 		}
 		wg.Queue(func() {
 			if _, err := os.Stat(blob); err == nil {
@@ -807,7 +1078,7 @@ func writePrintedBlobs(blobDir string, session *IncrementalSession, state *incre
 				return
 			}
 			temporary := fmt.Sprintf("%s.%d.tmp", blob, time.Now().UnixNano())
-			err := outputFile(temporary, []byte(entry.Printed))
+			err := outputFile(temporary, []byte(text))
 			if err == nil {
 				if err = os.Rename(temporary, blob); err != nil {
 					_ = os.Remove(temporary)
@@ -822,12 +1093,61 @@ func writePrintedBlobs(blobDir string, session *IncrementalSession, state *incre
 			}
 		})
 	}
+	for _, entry := range state.files {
+		if entry.PrintedHash == "" || livePrinted[entry.PrintedHash] {
+			continue
+		}
+		livePrinted[entry.PrintedHash] = true
+		if !entry.printedLoaded {
+			continue
+		}
+		queueWrite(blobDir, entry.PrintedHash, entry.Printed)
+	}
+	if dtsDir != "" {
+		for _, sym := range state.symbols {
+			if sym == nil {
+				continue
+			}
+			if sym.OrigDtsHash != "" {
+				k := dtsBlobKey(sym.OrigDtsHash)
+				if !liveDts[k] {
+					liveDts[k] = true
+					if text, ok := dtsBlobs[sym.OrigDtsHash]; ok {
+						queueWrite(dtsDir, k, text)
+					}
+				}
+			}
+			if sym.ProxyDtsHash != "" {
+				k := dtsBlobKey(sym.ProxyDtsHash)
+				if !liveDts[k] {
+					liveDts[k] = true
+					if text, ok := dtsBlobs[sym.ProxyDtsHash]; ok {
+						queueWrite(dtsDir, k, text)
+					}
+				}
+			}
+		}
+	}
 	wg.RunAndWait()
 	if len(errs) > 0 {
 		return errs[0]
 	}
 
-	entries, err := os.ReadDir(blobDir)
+	if err := gcBlobDir(blobDir, livePrinted, session); err != nil {
+		return err
+	}
+	if dtsDir != "" {
+		_ = gcBlobDir(dtsDir, liveDts, session)
+	}
+	return nil
+}
+
+// gcBlobDir deletes unreferenced blobs in dir once total entries exceed twice the live count.
+func gcBlobDir(dir string, live map[string]bool, session *IncrementalSession) error {
+	if dir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -837,9 +1157,11 @@ func writePrintedBlobs(blobDir string, session *IncrementalSession, state *incre
 	if len(entries) > 2*len(live) {
 		for _, entry := range entries {
 			if !live[entry.Name()] {
-				blob := nodepath.Join(blobDir, entry.Name())
+				blob := nodepath.Join(dir, entry.Name())
 				_ = os.Remove(blob)
-				session.setKnownBlob(blob, false)
+				if session != nil {
+					session.setKnownBlob(blob, false)
+				}
 			}
 		}
 	}
@@ -888,7 +1210,11 @@ func parseIncrementalCache(path string, key string, loaded *loadedConfig, progra
 	if cache.Key != key {
 		return nil, errors.New("the options, the project files or goblox changed")
 	}
-	state := &incrementalState{key: cache.Key, files: cache.Files, rojoFingerprint: cache.RojoFingerprint, rojoWarnings: cache.RojoWarnings}
+	symbols := cache.Symbols
+	if len(symbols) == 0 {
+		symbols = readIncrementalSymbols(path, key)
+	}
+	state := &incrementalState{key: cache.Key, files: cache.Files, symbols: symbols, rojoFingerprint: cache.RojoFingerprint, rojoWarnings: cache.RojoWarnings}
 	if state.files == nil {
 		return nil, errors.New("the cache is corrupt")
 	}

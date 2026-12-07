@@ -502,7 +502,7 @@ func getEffectsOfListOrNode(value luau.ListOrNode) *EvaluationEffects {
 		}
 	}
 	// accumulate once per subtree instead of copying growing binding sets at every level
-	result := &EvaluationEffects{Reads: map[Binding]bool{}, Writes: map[Binding]bool{}}
+	result := &EvaluationEffects{}
 	var visit func(node luau.Node)
 	visit = func(node luau.Node) {
 		if isConstantReference(node) {
@@ -518,8 +518,11 @@ func getEffectsOfListOrNode(value luau.ListOrNode) *EvaluationEffects {
 		var left luau.ListOrNode
 		switch n := node.(type) {
 		case *luau.Identifier, *luau.TemporaryIdentifier:
-			result.Reads[getBinding(node)] = true
-			forEachChild(node, visit)
+			if result.Reads == nil {
+				result.Reads = map[Binding]bool{getBinding(node): true}
+			} else {
+				result.Reads[getBinding(node)] = true
+			}
 			return
 		case *luau.Assignment:
 			left = n.Left
@@ -529,7 +532,11 @@ func getEffectsOfListOrNode(value luau.ListOrNode) *EvaluationEffects {
 		if left != nil {
 			addTarget := func(target luau.Node) {
 				if luau.IsAnyIdentifier(target) {
-					result.Writes[getBinding(target)] = true
+					if result.Writes == nil {
+						result.Writes = map[Binding]bool{getBinding(target): true}
+					} else {
+						result.Writes[getBinding(target)] = true
+					}
 				} else {
 					mergeInto(result, UNKNOWN_EFFECTS)
 				}
@@ -555,11 +562,21 @@ func getEffectsOfListOrNode(value luau.ListOrNode) *EvaluationEffects {
 
 // mergeInto adds the bindings and flags of effects to result, which is owned by the caller.
 func mergeInto(result *EvaluationEffects, effects *EvaluationEffects) {
-	for key := range effects.Reads {
-		result.Reads[key] = true
+	if len(effects.Reads) > 0 {
+		if result.Reads == nil {
+			result.Reads = make(map[Binding]bool, len(effects.Reads))
+		}
+		for key := range effects.Reads {
+			result.Reads[key] = true
+		}
 	}
-	for key := range effects.Writes {
-		result.Writes[key] = true
+	if len(effects.Writes) > 0 {
+		if result.Writes == nil {
+			result.Writes = make(map[Binding]bool, len(effects.Writes))
+		}
+		for key := range effects.Writes {
+			result.Writes[key] = true
+		}
 	}
 	result.ReadsHeap = result.ReadsHeap || effects.ReadsHeap
 	result.WritesHeap = result.WritesHeap || effects.WritesHeap

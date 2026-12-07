@@ -82,6 +82,9 @@ func (h *affectedFilesHandler) computeDtsSignature(file *ast.SourceFile) string 
 				panic("File extension for signature expected to be dts, got : " + fileName)
 			}
 			signature = h.program.snapshot.computeSignatureWithDiagnostics(file, text, data)
+			if h.program.onDtsEmit != nil {
+				h.program.onDtsEmit(file, text, data != nil && len(data.Diagnostics) > 0)
+			}
 			return nil
 		},
 	})
@@ -163,7 +166,12 @@ func (h *affectedFilesHandler) forEachFileReferencedBy(file *ast.SourceFile, fn 
 	seenFileNamesMap := map[tspath.Path]*ast.SourceFile{}
 	// Start with the paths this file was referenced by
 	seenFileNamesMap[file.Path()] = file
-	queue := slices.Collect(h.program.snapshot.referencedMap.getReferencedBy(file.Path()))
+	var queue []tspath.Path
+	for ref := range h.program.snapshot.referencedMap.getReferencedBy(file.Path()) {
+		if h.program.dependentFilter == nil || h.program.dependentFilter(file.Path(), ref) {
+			queue = append(queue, ref)
+		}
+	}
 	for len(queue) > 0 {
 		currentPath := queue[len(queue)-1]
 		queue = queue[:len(queue)-1]
@@ -176,7 +184,9 @@ func (h *affectedFilesHandler) forEachFileReferencedBy(file *ast.SourceFile, fn 
 			}
 			if queueForFile {
 				for ref := range h.program.snapshot.referencedMap.getReferencedBy(currentFile.Path()) {
-					queue = append(queue, ref)
+					if h.program.dependentFilter == nil || h.program.dependentFilter(currentFile.Path(), ref) {
+						queue = append(queue, ref)
+					}
 				}
 			}
 		}
@@ -265,6 +275,9 @@ func (h *affectedFilesHandler) handleDtsMayChangeOfAffectedFile(dtsMayChange dts
 
 	// Go through files that reference affected file and handle dts emit and semantic diagnostics for them and their references
 	for fileReferencingChangedFile := range h.program.snapshot.referencedMap.getReferencedBy(affectedFile.Path()) {
+		if h.program.dependentFilter != nil && !h.program.dependentFilter(affectedFile.Path(), fileReferencingChangedFile) {
+			continue
+		}
 		if h.handleDtsMayChangeOfGlobalScope(dtsMayChange, fileReferencingChangedFile, invalidateJsFiles) {
 			return
 		}
