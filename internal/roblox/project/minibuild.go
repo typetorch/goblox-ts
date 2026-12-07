@@ -34,6 +34,7 @@ import (
 type miniCompilerHost struct {
 	compiler.CompilerHost
 	blobDir     string
+	dtsBlobDir  string
 	changed     map[string]bool
 	printed     map[string]string
 	origProgram *compiler.Program
@@ -57,13 +58,18 @@ func (h *miniCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.S
 	}
 	if entry, isProjectFile := h.files[opts.FileName]; isProjectFile {
 		sym := h.symbols[opts.FileName]
-		if sym != nil && !sym.NeedsFullSource && h.blobDir != "" {
+		if sym != nil && !sym.NeedsFullSource && h.dtsBlobDir != "" {
+			if h.useProxyDts && sym.OrigDtsHash != "" && sym.OrigDtsHash == sym.ProxyDtsHash && h.origProgram != nil {
+				if sf := h.origProgram.GetSourceFileByPath(opts.Path); sf != nil && sf.ParseOptions() == opts {
+					return sf
+				}
+			}
 			hash := sym.OrigDtsHash
 			if h.useProxyDts {
 				hash = sym.ProxyDtsHash
 			}
 			if hash != "" {
-				if stub, ok := readDtsStub(h.blobDir, hash); ok {
+				if stub, ok := readDtsStub(h.dtsBlobDir, hash); ok {
 					sf := parser.ParseSourceFile(opts, stub, core.ScriptKindTS)
 					if len(sf.Diagnostics()) == 0 {
 						return sf
@@ -94,6 +100,47 @@ func (h *miniCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.S
 		}
 	}
 	return h.CompilerHost.GetSourceFile(opts)
+}
+
+// printedBlobsValid checks that every unchanged reprinted file's printed-text blob is still present
+// and intact in blobDir. Uses the racy-git-safe stat fast path on Linux and falls back to hashing
+// recently-written or mismatched blobs so missing or corrupt blobs trigger a full rebuild.
+func printedBlobsValid(blobDir string, files map[string]*incrementalFile, changedSet map[string]bool) bool {
+	type check struct {
+		hash string
+		stat fileStatMeta
+	}
+	seen := make(map[string]bool, len(files))
+	var checks []check
+	for fileName, entry := range files {
+		if changedSet[fileName] || entry == nil || entry.PrintedHash == "" || seen[entry.PrintedHash] {
+			continue
+		}
+		seen[entry.PrintedHash] = true
+		checks = append(checks, check{hash: entry.PrintedHash, stat: entry.PrintedStat})
+	}
+	if len(checks) == 0 {
+		return true
+	}
+	nowNano := time.Now().UnixNano()
+	var invalid atomic.Bool
+	wg := core.NewWorkGroup(false)
+	for _, c := range checks {
+		wg.Queue(func() {
+			if invalid.Load() {
+				return
+			}
+			blob := nodepath.Join(blobDir, c.hash)
+			if c.stat.matchesUnracy(blob, nowNano) {
+				return
+			}
+			if h, ok := hashOSFile(blob); !ok || h != c.hash {
+				invalid.Store(true)
+			}
+		})
+	}
+	wg.RunAndWait()
+	return !invalid.Load()
 }
 
 func computeRojoFingerprint(rojoResolver *rojo.RojoResolver, pkgRojoResolvers []*rojo.RojoResolver, nodeModulesPathMapping map[string]string) string {
@@ -219,10 +266,15 @@ func tryIncrementalMiniBuild(
 	// Single checker for small incremental edits avoids duplicating @rbxts/types in RAM.
 	miniConfig := loaded.config.WithFileNamesAndCheckers(miniRoots, 1)
 	blobDir := incrementalBlobDir(data, cachePath)
+	dtsBlobDir := incrementalDtsBlobDir(blobDir)
+	if len(plugins) > 0 && blobDir != "" && !printedBlobsValid(blobDir, fullCache.Files, changedSet) {
+		return nil, false, nil
+	}
 	baseHost := compiler.NewCachedFSCompilerHost(loaded.host.cwd, loaded.host.fs, bundled.LibPath(), loaded.extendedConfigCache, nil, nil)
 	origHost := &miniCompilerHost{
 		CompilerHost: baseHost,
 		blobDir:      blobDir,
+		dtsBlobDir:   dtsBlobDir,
 		changed:      changedSet,
 		files:        fullCache.Files,
 		symbols:      fullCache.Symbols,
@@ -326,6 +378,7 @@ func tryIncrementalMiniBuild(
 		proxyHost := &miniCompilerHost{
 			CompilerHost: baseHost,
 			blobDir:      blobDir,
+			dtsBlobDir:   dtsBlobDir,
 			changed:      changedSet,
 			printed:      newPrinted,
 			origProgram:  origMini,
@@ -570,10 +623,10 @@ func tryIncrementalMiniBuild(
 		}
 	}
 
-	// Write any newly created printed / .d.ts stub blobs.
+	// Write any newly created printed / .d.ts stub blobs, update PrintedStat, and run blob GC.
 	if blobDir != "" {
-		writeBlob := func(name string, text string) error {
-			blob := nodepath.Join(blobDir, name)
+		writeBlob := func(dir string, name string, text string) error {
+			blob := nodepath.Join(dir, name)
 			if _, statErr := os.Stat(blob); statErr == nil {
 				return nil
 			}
@@ -588,18 +641,47 @@ func tryIncrementalMiniBuild(
 			return nil
 		}
 		for h, txt := range printedBlobsToWrite {
-			if err := writeBlob(h, txt); err != nil {
+			if err := writeBlob(blobDir, h, txt); err != nil {
 				LogService.WriteLineIfVerbose("incremental: mini-build blob write failed: " + err.Error())
 				_ = os.Remove(cachePath)
 				goto doneCache
 			}
 		}
-		for h, txt := range dtsBlobsToWrite {
-			if err := writeBlob(dtsBlobKey(h), txt); err != nil {
-				LogService.WriteLineIfVerbose("incremental: mini-build dts blob write failed: " + err.Error())
-				_ = os.Remove(cachePath)
-				goto doneCache
+		for _, sf := range changedOrigFiles {
+			if entry := fullCache.Files[sf.FileName()]; entry != nil && entry.PrintedHash != "" {
+				entry.PrintedStat, _ = readFileStatMeta(nodepath.Join(blobDir, entry.PrintedHash))
 			}
+		}
+		if dtsBlobDir != "" {
+			for h, txt := range dtsBlobsToWrite {
+				if err := writeBlob(dtsBlobDir, dtsBlobKey(h), txt); err != nil {
+					LogService.WriteLineIfVerbose("incremental: mini-build dts blob write failed: " + err.Error())
+					_ = os.Remove(cachePath)
+					goto doneCache
+				}
+			}
+		}
+		livePrinted := make(map[string]bool, len(fullCache.Files))
+		for _, entry := range fullCache.Files {
+			if entry != nil && entry.PrintedHash != "" {
+				livePrinted[entry.PrintedHash] = true
+			}
+		}
+		_ = gcBlobDir(blobDir, livePrinted, opts.Incremental)
+		if dtsBlobDir != "" {
+			liveDts := make(map[string]bool, len(fullCache.Symbols)*2)
+			for _, sym := range fullCache.Symbols {
+				if sym == nil {
+					continue
+				}
+				if sym.OrigDtsHash != "" {
+					liveDts[dtsBlobKey(sym.OrigDtsHash)] = true
+				}
+				if sym.ProxyDtsHash != "" {
+					liveDts[dtsBlobKey(sym.ProxyDtsHash)] = true
+				}
+			}
+			_ = gcBlobDir(dtsBlobDir, liveDts, opts.Incremental)
 		}
 	}
 

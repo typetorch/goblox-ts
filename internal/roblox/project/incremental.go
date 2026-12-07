@@ -109,9 +109,10 @@ type incrementalFile struct {
 	// Printed is the plugins' output, when they changed the file (Reprinted). The cache file has only its hash,
 	// PrintedHash: the text is in a blob of the build's blob directory, read when plugin work needs it (printed).
 	// Without a blob directory the text is in the cache file.
-	Printed     string `json:"printed,omitzero"`
-	PrintedHash string `json:"printedHash,omitzero"`
-	Reprinted   bool   `json:"reprinted,omitzero"`
+	Printed     string       `json:"printed,omitzero"`
+	PrintedHash string       `json:"printedHash,omitzero"`
+	PrintedStat fileStatMeta `json:"printedStat,omitzero"`
+	Reprinted   bool         `json:"reprinted,omitzero"`
 	// printedLoaded is whether Printed has the text of PrintedHash
 	printedLoaded bool
 	OutputHash    string `json:"outputHash"`
@@ -828,18 +829,30 @@ func incrementalBlobDir(data *transform.ProjectData, cachePath string) string {
 	return nodepath.Join(data.NodeModulesPath, ".cache", "goblox", hex.EncodeToString(sum[:8]))
 }
 
+// incrementalDtsBlobDir is the sibling directory for cached .d.ts stub blobs (node_modules/.cache/goblox-dts/<cache>),
+// kept separate from blobDir so node_modules/.cache/goblox/<cache> contains only plugin-printed blobs.
+func incrementalDtsBlobDir(blobDir string) string {
+	if blobDir == "" {
+		return ""
+	}
+	return nodepath.Join(nodepath.Dirname(nodepath.Dirname(blobDir)), "goblox-dts", nodepath.Basename(blobDir))
+}
+
 func writeIncrementalCache(path string, blobDir string, session *IncrementalSession, state *incrementalState, original *incremental.Program, proxy *incremental.Program, upToDate *upToDateState, dtsBlobs map[string]string) error {
 	var files map[string]*incrementalFile
 	if blobDir != "" {
 		if err := writePrintedBlobs(blobDir, session, state, dtsBlobs); err != nil {
 			return err
 		}
-		// the texts stay in the blobs
+		// the texts stay in the blobs; record stat metadata for fast validation in incremental mini-builds
 		files = make(map[string]*incrementalFile, len(state.files))
 		for fileName, entry := range state.files {
-			if entry.Printed != "" {
+			if entry.Printed != "" || entry.PrintedHash != "" {
 				stored := *entry
 				stored.Printed = ""
+				if stored.PrintedHash != "" {
+					stored.PrintedStat, _ = readFileStatMeta(nodepath.Join(blobDir, stored.PrintedHash))
+				}
 				entry = &stored
 			}
 			files[fileName] = entry
@@ -898,16 +911,18 @@ func writeIncrementalCacheBody(path string, body []byte) error {
 	return nil
 }
 
-// writePrintedBlobs writes the printed texts and .d.ts stub blobs of state to blobDir, one file per text
-// named by its hash, unless the session knows the blob is there, then deletes unreferenced blobs once they
-// outnumber the live ones 2:1.
+// writePrintedBlobs writes the printed texts of state to blobDir and cached .d.ts stubs to the sibling
+// dts blob directory, one file per text named by its hash, unless the session knows the blob is there,
+// then deletes unreferenced blobs in each directory once they outnumber the live ones 2:1.
 func writePrintedBlobs(blobDir string, session *IncrementalSession, state *incrementalState, dtsBlobs map[string]string) error {
-	live := make(map[string]bool, len(state.files)*2)
+	livePrinted := make(map[string]bool, len(state.files))
+	liveDts := make(map[string]bool, len(state.symbols)*2)
+	dtsDir := incrementalDtsBlobDir(blobDir)
 	var errs []error
 	var mu sync.Mutex
 	wg := core.NewWorkGroup(false)
-	queueWrite := func(name string, text string) {
-		blob := nodepath.Join(blobDir, name)
+	queueWrite := func(dir string, name string, text string) {
+		blob := nodepath.Join(dir, name)
 		if session.knownBlob(blob) {
 			return
 		}
@@ -933,34 +948,36 @@ func writePrintedBlobs(blobDir string, session *IncrementalSession, state *incre
 		})
 	}
 	for _, entry := range state.files {
-		if entry.PrintedHash == "" || live[entry.PrintedHash] {
+		if entry.PrintedHash == "" || livePrinted[entry.PrintedHash] {
 			continue
 		}
-		live[entry.PrintedHash] = true
+		livePrinted[entry.PrintedHash] = true
 		if !entry.printedLoaded {
 			continue
 		}
-		queueWrite(entry.PrintedHash, entry.Printed)
+		queueWrite(blobDir, entry.PrintedHash, entry.Printed)
 	}
-	for _, sym := range state.symbols {
-		if sym == nil {
-			continue
-		}
-		if sym.OrigDtsHash != "" {
-			k := dtsBlobKey(sym.OrigDtsHash)
-			if !live[k] {
-				live[k] = true
-				if text, ok := dtsBlobs[sym.OrigDtsHash]; ok {
-					queueWrite(k, text)
+	if dtsDir != "" {
+		for _, sym := range state.symbols {
+			if sym == nil {
+				continue
+			}
+			if sym.OrigDtsHash != "" {
+				k := dtsBlobKey(sym.OrigDtsHash)
+				if !liveDts[k] {
+					liveDts[k] = true
+					if text, ok := dtsBlobs[sym.OrigDtsHash]; ok {
+						queueWrite(dtsDir, k, text)
+					}
 				}
 			}
-		}
-		if sym.ProxyDtsHash != "" {
-			k := dtsBlobKey(sym.ProxyDtsHash)
-			if !live[k] {
-				live[k] = true
-				if text, ok := dtsBlobs[sym.ProxyDtsHash]; ok {
-					queueWrite(k, text)
+			if sym.ProxyDtsHash != "" {
+				k := dtsBlobKey(sym.ProxyDtsHash)
+				if !liveDts[k] {
+					liveDts[k] = true
+					if text, ok := dtsBlobs[sym.ProxyDtsHash]; ok {
+						queueWrite(dtsDir, k, text)
+					}
 				}
 			}
 		}
@@ -970,7 +987,21 @@ func writePrintedBlobs(blobDir string, session *IncrementalSession, state *incre
 		return errs[0]
 	}
 
-	entries, err := os.ReadDir(blobDir)
+	if err := gcBlobDir(blobDir, livePrinted, session); err != nil {
+		return err
+	}
+	if dtsDir != "" {
+		_ = gcBlobDir(dtsDir, liveDts, session)
+	}
+	return nil
+}
+
+// gcBlobDir deletes unreferenced blobs in dir once total entries exceed twice the live count.
+func gcBlobDir(dir string, live map[string]bool, session *IncrementalSession) error {
+	if dir == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
@@ -980,9 +1011,11 @@ func writePrintedBlobs(blobDir string, session *IncrementalSession, state *incre
 	if len(entries) > 2*len(live) {
 		for _, entry := range entries {
 			if !live[entry.Name()] {
-				blob := nodepath.Join(blobDir, entry.Name())
+				blob := nodepath.Join(dir, entry.Name())
 				_ = os.Remove(blob)
-				session.setKnownBlob(blob, false)
+				if session != nil {
+					session.setKnownBlob(blob, false)
+				}
 			}
 		}
 	}
