@@ -2553,6 +2553,18 @@ func (node *SourceFile) ParseOptions() SourceFileParseOptions {
 	return node.parseOptions
 }
 
+// NewMetadataStub (goblox) returns a minimal SourceFile carrying only fileName, parseOptions,
+// ScriptKind, and IsDeclarationFile so the full AST, text, and binder data of a replaced file
+// can be garbage-collected while keeping incremental BuildInfo serialization intact.
+func (node *SourceFile) NewMetadataStub() *SourceFile {
+	return &SourceFile{
+		fileName:          node.fileName,
+		parseOptions:      node.parseOptions,
+		ScriptKind:        node.ScriptKind,
+		IsDeclarationFile: node.IsDeclarationFile,
+	}
+}
+
 func (node *SourceFile) Text() string {
 	return node.text
 }

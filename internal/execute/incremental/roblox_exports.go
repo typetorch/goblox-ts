@@ -352,6 +352,13 @@ func (p *Program) SameFiles(program *compiler.Program) bool {
 	return true
 }
 
+// ClearFileListCache drops the cached SourceFile slice so replaced ASTs can be reclaimed before commit.
+func (p *Program) ClearFileListCache() {
+	if p != nil && p.snapshot != nil {
+		p.snapshot.allFilesExcludingDefaultLibraryFile = nil
+	}
+}
+
 // Detached is the state without the compiler program, so the old program's checkers can be collected.
 func (p *Program) Detached() *Program {
 	p.snapshot.allFilesExcludingDefaultLibraryFile = nil

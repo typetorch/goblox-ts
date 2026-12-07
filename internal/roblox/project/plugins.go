@@ -147,10 +147,26 @@ func RunPlugins(ctx context.Context, program *compiler.Program, plugins []Plugin
 		return result
 	}
 	host := &proxyHost{CompilerHost: program.Host(), program: program, transformed: result.Transformed, parse: opts.ParseTransformed}
-	result.Program = compiler.NewProgram(compiler.ProgramOptions{Config: program.CommandLine(), Host: host, CheckSourceFilesOnly: program.CheckSourceFilesOnly()})
-	// NewProgram has already loaded every source file; release references to the original program and printed texts.
+	replacedPaths := make([]tspath.Path, 0, len(result.Transformed))
+	for fileName := range result.Transformed {
+		if sf := program.GetSourceFile(fileName); sf != nil {
+			replacedPaths = append(replacedPaths, sf.Path())
+		}
+	}
+	if len(replacedPaths) == len(result.Transformed) {
+		if reused, parsed, ok := program.ReuseProgramWithHost(replacedPaths, host); ok {
+			result.Program = reused
+		} else {
+			host.parsed = parsed
+			result.Program = compiler.NewProgram(compiler.ProgramOptions{Config: program.CommandLine(), Host: host, CheckSourceFilesOnly: program.CheckSourceFilesOnly()})
+		}
+	} else {
+		result.Program = compiler.NewProgram(compiler.ProgramOptions{Config: program.CommandLine(), Host: host, CheckSourceFilesOnly: program.CheckSourceFilesOnly()})
+	}
+	// Release references to the original program, printed texts, and parsed cache now that proxyProgram is built.
 	host.program = nil
 	host.transformed = nil
+	host.parsed = nil
 	host.parse = nil
 	return result
 }
@@ -257,10 +273,14 @@ type proxyHost struct {
 	compiler.CompilerHost
 	program     *compiler.Program
 	transformed map[string]string
+	parsed      map[string]*ast.SourceFile
 	parse       func(opts ast.SourceFileParseOptions, text string) *ast.SourceFile
 }
 
 func (h *proxyHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
+	if sf, ok := h.parsed[opts.FileName]; ok && sf != nil && sf.ParseOptions() == opts {
+		return sf
+	}
 	if text, ok := h.transformed[opts.FileName]; ok {
 		if h.parse != nil {
 			return h.parse(opts, text)

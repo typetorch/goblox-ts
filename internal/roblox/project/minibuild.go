@@ -33,15 +33,16 @@ import (
 // while loading changed files and macro/decorator files from real sources.
 type miniCompilerHost struct {
 	compiler.CompilerHost
-	blobDir     string
-	dtsBlobDir  string
-	changed     map[string]bool
-	printed     map[string]string
-	origProgram *compiler.Program
-	files       map[string]*incrementalFile
-	symbols     map[string]*fileSymbolInfo
-	useProxyDts bool
-	stubFailed  atomic.Bool
+	blobDir      string
+	dtsBlobDir   string
+	changed      map[string]bool
+	printed      map[string]string
+	origProgram  *compiler.Program
+	files        map[string]*incrementalFile
+	symbols      map[string]*fileSymbolInfo
+	useProxyDts  bool
+	stubFailed   atomic.Bool
+	proxyDiffers atomic.Bool
 }
 
 func (h *miniCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.SourceFile {
@@ -58,6 +59,11 @@ func (h *miniCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.S
 	}
 	if entry, isProjectFile := h.files[opts.FileName]; isProjectFile {
 		sym := h.symbols[opts.FileName]
+		if !h.useProxyDts {
+			if (entry != nil && entry.Reprinted) || (sym != nil && sym.OrigDtsHash != sym.ProxyDtsHash) {
+				h.proxyDiffers.Store(true)
+			}
+		}
 		if sym != nil && !sym.NeedsFullSource && h.dtsBlobDir != "" {
 			if h.useProxyDts && sym.OrigDtsHash != "" && sym.OrigDtsHash == sym.ProxyDtsHash && h.origProgram != nil {
 				if sf := h.origProgram.GetSourceFileByPath(opts.Path); sf != nil && sf.ParseOptions() == opts {
@@ -97,6 +103,12 @@ func (h *miniCompilerHost) GetSourceFile(opts ast.SourceFileParseOptions) *ast.S
 			if sf := h.origProgram.GetSourceFileByPath(opts.Path); sf != nil && sf.ParseOptions() == opts {
 				return sf
 			}
+		}
+	}
+	// Reuse already-parsed and bound library / node_modules SourceFiles (including @rbxts/types) from origMini.
+	if h.origProgram != nil {
+		if sf := h.origProgram.GetSourceFileByPath(opts.Path); sf != nil && sf.ParseOptions() == opts {
+			return sf
 		}
 	}
 	return h.CompilerHost.GetSourceFile(opts)
@@ -372,27 +384,29 @@ func tryIncrementalMiniBuild(
 				newOrigDts[f] = dtsText
 			}
 		}
-		origMini.ReleaseCheckers()
+		if len(newPrinted) > 0 || origHost.proxyDiffers.Load() {
+			origMini.ReleaseCheckers()
 
-		// Build proxyMini only with changed files (printed if modified) and proxy .d.ts stubs for clean deps.
-		proxyHost := &miniCompilerHost{
-			CompilerHost: baseHost,
-			blobDir:      blobDir,
-			dtsBlobDir:   dtsBlobDir,
-			changed:      changedSet,
-			printed:      newPrinted,
-			origProgram:  origMini,
-			files:        fullCache.Files,
-			symbols:      fullCache.Symbols,
-			useProxyDts:  true,
-		}
-		proxyMini = compiler.NewProgram(compiler.ProgramOptions{
-			Config:               miniConfig,
-			Host:                 proxyHost,
-			CheckSourceFilesOnly: true,
-		})
-		if proxyHost.stubFailed.Load() {
-			return fallback()
+			// Build proxyMini only with changed files (printed if modified) and proxy .d.ts stubs for clean deps.
+			proxyHost := &miniCompilerHost{
+				CompilerHost: baseHost,
+				blobDir:      blobDir,
+				dtsBlobDir:   dtsBlobDir,
+				changed:      changedSet,
+				printed:      newPrinted,
+				origProgram:  origMini,
+				files:        fullCache.Files,
+				symbols:      fullCache.Symbols,
+				useProxyDts:  true,
+			}
+			proxyMini = compiler.NewProgram(compiler.ProgramOptions{
+				Config:               miniConfig,
+				Host:                 proxyHost,
+				CheckSourceFilesOnly: true,
+			})
+			if proxyHost.stubFailed.Load() {
+				return fallback()
+			}
 		}
 	}
 
@@ -569,6 +583,7 @@ func tryIncrementalMiniBuild(
 			OutputHash: incremental.ComputeHash(results[i].source, false),
 			Clean:      true,
 		}
+		entry.OutputStat, _ = readFileStatMeta(pathTranslator.GetOutputPath(f))
 		if reprinted {
 			entry.PrintedHash = proxyVersion
 			if blobDir != "" {
@@ -580,7 +595,13 @@ func tryIncrementalMiniBuild(
 		if compilerOptions.GetEmitDeclarations() {
 			declPath := declarationOutputPath(proxyMini, f)
 			entry.DtsHash = declarationHashes[declPath]
+			if entry.DtsHash != "" {
+				entry.DtsStat, _ = readFileStatMeta(declPath)
+			}
 			entry.DtsMapHash = declarationHashes[declPath+".map"]
+			if entry.DtsMapHash != "" {
+				entry.DtsMapStat, _ = readFileStatMeta(declPath + ".map")
+			}
 		}
 		fullCache.Files[f] = entry
 

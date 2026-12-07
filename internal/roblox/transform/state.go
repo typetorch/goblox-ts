@@ -161,10 +161,15 @@ func getOrSetDefault[K comparable, V any](m map[K]V, key K, getDefaultValue func
 // destination for generated statements.
 type Prereqs struct {
 	Statements *luau.List
+	list       luau.List
 }
 
 // NewPrereqs is `new Prereqs()`.
-func NewPrereqs() *Prereqs { return &Prereqs{Statements: luau.MakeList()} }
+func NewPrereqs() *Prereqs {
+	p := &Prereqs{}
+	p.Statements = &p.list
+	return p
+}
 
 func (p *Prereqs) Push(statement luau.Statement)     { p.Statements.Push(statement) }
 func (p *Prereqs) PushList(statements *luau.List)    { p.Statements.PushList(statements) }

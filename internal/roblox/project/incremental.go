@@ -115,10 +115,13 @@ type incrementalFile struct {
 	Reprinted   bool         `json:"reprinted,omitzero"`
 	// printedLoaded is whether Printed has the text of PrintedHash
 	printedLoaded bool
-	OutputHash    string `json:"outputHash"`
+	OutputHash    string       `json:"outputHash"`
+	OutputStat    fileStatMeta `json:"outputStat,omitzero"`
 	// DtsHash and DtsMapHash are the hashes of its declaration outputs, when the build emits them
-	DtsHash    string `json:"dtsHash,omitzero"`
-	DtsMapHash string `json:"dtsMapHash,omitzero"`
+	DtsHash    string       `json:"dtsHash,omitzero"`
+	DtsStat    fileStatMeta `json:"dtsStat,omitzero"`
+	DtsMapHash string       `json:"dtsMapHash,omitzero"`
+	DtsMapStat fileStatMeta `json:"dtsMapStat,omitzero"`
 	// Clean is false when the file had diagnostics, which the next build has to report again
 	Clean bool `json:"clean,omitzero"`
 }
@@ -149,12 +152,20 @@ type incrementalBuild struct {
 	rojoConfigFiles []string
 
 	// symbol-level export signatures and .d.ts stubs collected during this build
-	symMu           sync.Mutex
-	newOrigExports  map[string]*fileExportSig
-	newProxyExports map[string]*fileExportSig
-	newOrigDts      map[string]string
-	newProxyDts     map[string]string
-	dirtyOrigPaths  map[tspath.Path]bool
+	symMu             sync.Mutex
+	newOrigExports    map[string]*fileExportSig
+	newProxyExports   map[string]*fileExportSig
+	newOrigDts        map[string]string
+	newProxyDts       map[string]string
+	dirtyOrigPaths    map[tspath.Path]bool
+	precomputedInputs map[string]upToDateInput
+	precomputedMeta   map[string]precomputedFileMeta
+}
+
+type precomputedFileMeta struct {
+	imports         map[string]*fileImportUsage
+	needsFullSource bool
+	affectsGlobal   bool
 }
 
 // incrementalEligible is false for what the state can't describe. KeepGoing writes the good files of a
@@ -244,9 +255,13 @@ func (s *IncrementalSession) begin(fs vfs.FS, loaded *loadedConfig, data *transf
 func staleOutputs(state *incrementalState, pathTranslator *rojo.PathTranslator, program *compiler.Program, sourceFiles []*ast.SourceFile) map[string]bool {
 	options := program.Options()
 	declarationMaps := options.GetAreDeclarationMapsEnabled()
-	isStale := func(path string, hash string) bool {
+	nowNano := time.Now().UnixNano()
+	isStale := func(path string, hash string, stat fileStatMeta) bool {
 		if hash == "" {
 			return true
+		}
+		if stat.matchesUnracy(path, nowNano) {
+			return false
 		}
 		h, ok := hashOSFile(path)
 		return !ok || h != hash
@@ -259,10 +274,10 @@ func staleOutputs(state *incrementalState, pathTranslator *rojo.PathTranslator, 
 			continue
 		}
 		wg.Queue(func() {
-			stale[i] = isStale(pathTranslator.GetOutputPath(sourceFile.FileName()), entry.OutputHash)
+			stale[i] = isStale(pathTranslator.GetOutputPath(sourceFile.FileName()), entry.OutputHash, entry.OutputStat)
 			if !stale[i] && pathTranslator.Declaration {
 				declarationPath := declarationOutputPath(program, sourceFile.FileName())
-				stale[i] = isStale(declarationPath, entry.DtsHash) || declarationMaps && isStale(declarationPath+".map", entry.DtsMapHash)
+				stale[i] = isStale(declarationPath, entry.DtsHash, entry.DtsStat) || declarationMaps && isStale(declarationPath+".map", entry.DtsMapHash, entry.DtsMapStat)
 			}
 		})
 	}
@@ -526,10 +541,49 @@ func (b *incrementalBuild) unchangedOutput(fileName string, source string) bool 
 	return entry != nil && entry.OutputHash == incremental.ComputeHash(source, false)
 }
 
+// prepareBeforeDropOriginal precomputes input hashes/stats and import/macro metadata for every
+// SourceFile in program whose pointer differs from proxyProgram, before DropReplacedSourceFiles
+// frees those replaced ASTs and texts.
+func (b *incrementalBuild) prepareBeforeDropOriginal(program *compiler.Program, proxyProgram *compiler.Program, allSourceFiles []*ast.SourceFile) {
+	if program == nil || proxyProgram == nil || program == proxyProgram {
+		return
+	}
+	var replaced []*ast.SourceFile
+	for _, sf := range program.GetSourceFiles() {
+		if proxyProgram.GetSourceFileByPath(sf.Path()) != sf {
+			replaced = append(replaced, sf)
+		}
+	}
+	if len(replaced) == 0 {
+		return
+	}
+	inputs := make([]upToDateInput, len(replaced))
+	metas := make([]precomputedFileMeta, len(replaced))
+	wg := core.NewWorkGroup(false)
+	for i, sf := range replaced {
+		wg.Queue(func() {
+			stat, _ := readFileStatMeta(sf.FileName())
+			inputs[i] = upToDateInput{FileName: sf.FileName(), Hash: incremental.ComputeHash(sf.Text(), false), Stat: stat}
+			metas[i] = precomputedFileMeta{
+				imports:         extractImportUsage(program, sf),
+				needsFullSource: fileNeedsFullSource(sf),
+				affectsGlobal:   incremental.AffectsGlobalScope(sf),
+			}
+		})
+	}
+	wg.RunAndWait()
+	b.precomputedInputs = make(map[string]upToDateInput, len(replaced))
+	b.precomputedMeta = make(map[string]precomputedFileMeta, len(replaced))
+	for i, sf := range replaced {
+		b.precomputedInputs[sf.FileName()] = inputs[i]
+		b.precomputedMeta[sf.FileName()] = metas[i]
+	}
+}
+
 // commit makes this build the last good state. processed and results are the parallel lists of the files
 // this build compiled.
-func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program, proxyProgram *compiler.Program, sourceFiles []*ast.SourceFile, transformed map[string]string, processed []*ast.SourceFile, results []*fileResult, declarationWrites []declarationWrite) {
-	if b.blocked || len(proxyProgram.GetGlobalDiagnostics(ctx)) > 0 {
+func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program, proxyProgram *compiler.Program, sourceFiles []*ast.SourceFile, transformed map[string]string, processed []*ast.SourceFile, results []*fileResult, declarationWrites []declarationWrite, hasGlobalDiagnostics bool) {
+	if b.blocked || hasGlobalDiagnostics {
 		return
 	}
 	state := &incrementalState{
@@ -549,8 +603,11 @@ func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program
 		}
 		if old := b.old; old != nil && old.files[fileName] != nil {
 			entry.OutputHash = old.files[fileName].OutputHash
+			entry.OutputStat = old.files[fileName].OutputStat
 			entry.DtsHash = old.files[fileName].DtsHash
+			entry.DtsStat = old.files[fileName].DtsStat
 			entry.DtsMapHash = old.files[fileName].DtsMapHash
+			entry.DtsMapStat = old.files[fileName].DtsMapStat
 		}
 		state.files[fileName] = entry
 	}
@@ -564,16 +621,31 @@ func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program
 
 	// the proxy's clean files are the ones compiled without a diagnostic, and whatever is not compiled
 	isProcessed := make(map[*ast.SourceFile]bool, len(processed))
+	declMaps := proxyProgram.Options().GetAreDeclarationMapsEnabled()
+	statWG := core.NewWorkGroup(false)
 	for i, file := range processed {
 		isProcessed[file] = true
 		entry := state.files[file.FileName()]
 		entry.OutputHash = incremental.ComputeHash(results[i].source, false)
+		outPath := b.pathTranslator.GetOutputPath(file.FileName())
+		var declPath string
 		if declarationHashes != nil {
 			// a missing hash makes the output stale for the next build
-			declarationPath := declarationOutputPath(proxyProgram, file.FileName())
-			entry.DtsHash = declarationHashes[declarationPath]
-			entry.DtsMapHash = declarationHashes[declarationPath+".map"]
+			declPath = declarationOutputPath(proxyProgram, file.FileName())
+			entry.DtsHash = declarationHashes[declPath]
+			entry.DtsMapHash = declarationHashes[declPath+".map"]
 		}
+		statWG.Queue(func() {
+			entry.OutputStat, _ = readFileStatMeta(outPath)
+			if declPath != "" {
+				if entry.DtsHash != "" {
+					entry.DtsStat, _ = readFileStatMeta(declPath)
+				}
+				if declMaps && entry.DtsMapHash != "" {
+					entry.DtsMapStat, _ = readFileStatMeta(declPath + ".map")
+				}
+			}
+		})
 		if len(results[i].preEmitDiagnostics) == 0 && len(results[i].transformDiagnostics) == 0 {
 			b.proxy.MarkClean(file)
 		} else {
@@ -581,6 +653,7 @@ func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program
 			entry.Clean = false
 		}
 	}
+	statWG.RunAndWait()
 	for _, file := range proxyProgram.GetSourceFiles() {
 		if !isProcessed[file] && state.files[file.FileName()] == nil {
 			b.proxy.MarkClean(file)
@@ -640,7 +713,11 @@ func (b *incrementalBuild) save(ctx context.Context, program *compiler.Program, 
 			sym = *b.old.symbols[fileName]
 		}
 		proxyFile := proxyProgram.GetSourceFile(fileName)
-		if isProcessed[proxyFile] || sym.Imports == nil && len(origFile.Imports()) > 0 || (b.old == nil || b.old.symbols == nil || b.old.symbols[fileName] == nil) {
+		if pre, ok := b.precomputedMeta[fileName]; ok {
+			sym.Imports = pre.imports
+			sym.NeedsFullSource = pre.needsFullSource
+			sym.AffectsGlobal = pre.affectsGlobal
+		} else if isProcessed[proxyFile] || sym.Imports == nil && len(origFile.Imports()) > 0 || (b.old == nil || b.old.symbols == nil || b.old.symbols[fileName] == nil) {
 			sym.Imports = extractImportUsage(program, origFile)
 			sym.NeedsFullSource = fileNeedsFullSource(origFile)
 			sym.AffectsGlobal = incremental.AffectsGlobalScope(origFile)

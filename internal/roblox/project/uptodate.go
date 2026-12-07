@@ -102,6 +102,10 @@ func (b *incrementalBuild) upToDateState(state *incrementalState) *upToDateState
 	wg := core.NewWorkGroup(false)
 	for i, file := range files {
 		wg.Queue(func() {
+			if pre, ok := b.precomputedInputs[file.FileName()]; ok {
+				result.Inputs[i] = pre
+				return
+			}
 			stat, _ := readFileStatMeta(file.FileName())
 			result.Inputs[i] = upToDateInput{FileName: file.FileName(), Hash: incremental.ComputeHash(file.Text(), false), Stat: stat}
 		})
@@ -371,9 +375,13 @@ func diffInputs(fs vfs.FS, inputs []upToDateInput) (changed []string, missing bo
 // good build wrote.
 func upToDateOutputs(saved *upToDateState, files map[string]*incrementalFile, pathTranslator *rojo.PathTranslator, options *core.CompilerOptions) bool {
 	declarationMaps := options.GetAreDeclarationMapsEnabled()
-	isStale := func(path string, hash string) bool {
+	nowNano := time.Now().UnixNano()
+	isStale := func(path string, hash string, stat fileStatMeta) bool {
 		if hash == "" {
 			return true
+		}
+		if stat.matchesUnracy(path, nowNano) {
+			return false
 		}
 		h, ok := hashOSFile(path)
 		return !ok || h != hash
@@ -383,9 +391,9 @@ func upToDateOutputs(saved *upToDateState, files map[string]*incrementalFile, pa
 	for i, source := range saved.SourceFiles {
 		entry := files[source.FileName]
 		wg.Queue(func() {
-			stale[i] = isStale(pathTranslator.GetOutputPath(source.FileName), entry.OutputHash)
+			stale[i] = isStale(pathTranslator.GetOutputPath(source.FileName), entry.OutputHash, entry.OutputStat)
 			if !stale[i] && source.Declaration != "" {
-				stale[i] = isStale(source.Declaration, entry.DtsHash) || declarationMaps && isStale(source.Declaration+".map", entry.DtsMapHash)
+				stale[i] = isStale(source.Declaration, entry.DtsHash, entry.DtsStat) || declarationMaps && isStale(source.Declaration+".map", entry.DtsMapHash, entry.DtsMapStat)
 			}
 		})
 	}

@@ -135,10 +135,19 @@ type expressionTypeCache struct {
 	readEnabled bool
 }
 
-func (c *Checker) canUseExpressionTypeCache(checkMode CheckMode) bool {
-	return checkMode&^CheckModeTypeOnly == 0 && len(c.contextualInfos) == 0 && len(c.inferenceContextInfos) == 0 &&
-		len(c.flowLoopStack) == 0 && len(c.typeResolutions) == 0 && len(c.contextualBindingPatterns) == 0 &&
-		c.apparentArgumentCount == nil && !c.isInferencePartiallyBlocked && !c.flowAnalysisDisabled
+func isContextFreeCachedExpr(node *ast.Node) bool {
+	switch node.Kind {
+	case ast.KindIdentifier, ast.KindPropertyAccessExpression, ast.KindThisKeyword, ast.KindSuperKeyword:
+		return true
+	}
+	return false
+}
+
+func (c *Checker) canUseExpressionTypeCache(node *ast.Node, checkMode CheckMode) bool {
+	return checkMode&^CheckModeTypeOnly == 0 && (len(c.contextualInfos) == 0 || isContextFreeCachedExpr(node)) &&
+		len(c.inferenceContextInfos) == 0 && len(c.flowLoopStack) == 0 && len(c.typeResolutions) == 0 &&
+		len(c.contextualBindingPatterns) == 0 && c.apparentArgumentCount == nil &&
+		!c.isInferencePartiallyBlocked && !c.flowAnalysisDisabled
 }
 
 // BeginRecordExpressionTypes records expression types computed during checkSourceFile without skipping any check.
@@ -223,7 +232,7 @@ func (c *Checker) PruneFileTransientCaches() {
 
 func (c *Checker) getCachedExpressionType(node *ast.Node) *Type {
 	cache := c.expressionTypeCache
-	if !cache.readEnabled || !c.canUseExpressionTypeCache(CheckModeTypeOnly) {
+	if !cache.readEnabled || !c.canUseExpressionTypeCache(node, CheckModeTypeOnly) {
 		return nil
 	}
 	if t, ok := cache.types[node]; ok {
@@ -234,7 +243,7 @@ func (c *Checker) getCachedExpressionType(node *ast.Node) *Type {
 }
 
 func (c *Checker) checkExpressionExCached(node *ast.Node, checkMode CheckMode) *Type {
-	if !c.canUseExpressionTypeCache(checkMode) {
+	if !c.canUseExpressionTypeCache(node, checkMode) {
 		return c.checkExpressionExUncached(node, checkMode)
 	}
 	cache := c.expressionTypeCache
