@@ -340,10 +340,12 @@ func collectProjectOutputs(fs vfs.FS, emitted []emittedOutput, compilerOptions *
 	if !isPackageProject(data) {
 		excluded = append(excluded[:len(excluded):len(excluded)], data.ProjectOptions.IncludePath)
 	}
-	buildInfoPath, cachePath := "", ""
+	buildInfoPath, cachePath, symbolsPath := "", "", ""
 	if pathTranslator.BuildInfoOutputPath != "" {
 		buildInfoPath = projectPathKey(fs, pathTranslator.BuildInfoOutputPath)
-		cachePath = projectPathKey(fs, incrementalCachePath(pathTranslator.BuildInfoOutputPath))
+		rawCachePath := incrementalCachePath(pathTranslator.BuildInfoOutputPath)
+		cachePath = projectPathKey(fs, rawCachePath)
+		symbolsPath = projectPathKey(fs, incrementalSymbolsPath(rawCachePath))
 	}
 
 	var walkFile func(input string)
@@ -355,7 +357,7 @@ func collectProjectOutputs(fs vfs.FS, emitted []emittedOutput, compilerOptions *
 		}
 		// a composite root can include deployment configs beside tsconfig, not just source assets
 		isDeploymentConfig := nodepath.Dirname(input) == data.ProjectPath && deploymentConfigRegex.MatchString(nodepath.Basename(input))
-		if configPaths[projectPathKey(fs, input)] || (buildInfoPath != "" && (projectPathKey(fs, input) == buildInfoPath || projectPathKey(fs, input) == cachePath)) || isDeploymentConfig {
+		if configPaths[projectPathKey(fs, input)] || (buildInfoPath != "" && (projectPathKey(fs, input) == buildInfoPath || projectPathKey(fs, input) == cachePath || projectPathKey(fs, input) == symbolsPath)) || isDeploymentConfig {
 			return
 		}
 		if strings.HasSuffix(input, ".ts") || strings.HasSuffix(input, ".tsx") {
@@ -427,6 +429,7 @@ func collectProjectOutputs(fs vfs.FS, emitted []emittedOutput, compilerOptions *
 	if pathTranslator.BuildInfoOutputPath != "" {
 		outputs.files[buildInfoPath] = ""
 		outputs.files[cachePath] = ""
+		outputs.files[symbolsPath] = ""
 	}
 	if data.RojoConfigPath != "" {
 		key := projectPathKey(fs, data.RojoConfigPath)

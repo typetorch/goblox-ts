@@ -205,7 +205,10 @@ func checkerWaveLimits(numFiles int) (waveFiles int, waveTypes uint32) {
 	if numFiles < 150 {
 		return 0, 0
 	}
-	waveFiles = 150
+	waveFiles = 0
+	if os.Getenv("GOBLOX_LOW_MEMORY") == "1" {
+		waveFiles = 200
+	}
 	if raw := os.Getenv("GOBLOX_CHECKER_WAVE"); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil {
 			waveFiles = n
@@ -223,21 +226,26 @@ func checkerWaveLimits(numFiles int) (waveFiles int, waveTypes uint32) {
 	return waveFiles, waveTypes
 }
 
-// astEvictor tracks remaining direct importers of each SourceFile in proxyFiles so finished files
-// that no remaining file can transitively import have their AST, text, and binder data released
-// at synchronized wave barriers during checkAndTransformFiles.
+// astEvictor condenses the direct import graph of proxyFiles into strongly connected components
+// (Tarjan's SCC) so both acyclic files and import cycles have their AST, text, and binder data
+// released at synchronized wave barriers once their SCC and all external importers finish.
 type astEvictor struct {
-	files        []*ast.SourceFile
-	deps         [][]int
-	remImporters []int
-	done         []bool
-	evicted      []bool
-	pin          []bool
-	rank         []int
-	fileSize     []int
-	canDrop      func(*ast.SourceFile) bool
-	stopped      bool
-	evictedAny   bool
+	files           []*ast.SourceFile
+	deps            [][]int
+	done            []bool
+	pin             []bool
+	fileSize        []int
+	sccID           []int
+	sccMembers      [][]int
+	sccDeps         [][]int
+	sccRemImporters []int
+	sccRemFiles     []int
+	sccEvicted      []bool
+	sccRank         []int
+	sccBytes        []int
+	canDrop         func(*ast.SourceFile) bool
+	stopped         bool
+	evictedAny      bool
 }
 
 func hasReExportStatement(sf *ast.SourceFile) bool {
@@ -255,15 +263,12 @@ func hasReExportStatement(sf *ast.SourceFile) bool {
 func newAstEvictor(program *compiler.Program, files []*ast.SourceFile, canDrop func(*ast.SourceFile) bool) *astEvictor {
 	n := len(files)
 	e := &astEvictor{
-		files:        files,
-		deps:         make([][]int, n),
-		remImporters: make([]int, n),
-		done:         make([]bool, n),
-		evicted:      make([]bool, n),
-		pin:          make([]bool, n),
-		rank:         make([]int, n),
-		fileSize:     make([]int, n),
-		canDrop:      canDrop,
+		files:    files,
+		deps:     make([][]int, n),
+		done:     make([]bool, n),
+		pin:      make([]bool, n),
+		fileSize: make([]int, n),
+		canDrop:  canDrop,
 	}
 	idxByPath := make(map[tspath.Path]int, n)
 	for i, sf := range files {
@@ -289,7 +294,6 @@ func newAstEvictor(program *compiler.Program, files []*ast.SourceFile, canDrop f
 			if j, ok := idxByPath[target.Path()]; ok && j != i && !seen[j] {
 				seen[j] = true
 				e.deps[i] = append(e.deps[i], j)
-				e.remImporters[j]++
 			}
 		}
 		if mods := resolved[sf.Path()]; len(mods) > 0 {
@@ -307,26 +311,100 @@ func newAstEvictor(program *compiler.Program, files []*ast.SourceFile, canDrop f
 			}
 		}
 	}
-	// Compute reverse-topological rank (0 = leaf/zero importers, higher = shared base) so waves
-	// process and evict high-level files before shared bases.
-	remCopy := slices.Clone(e.remImporters)
-	curRank := 0
-	var frontier []int
+
+	// Tarjan's strongly connected components so import cycles evict together as a single DAG node.
+	nextIndex := 0
+	tIndex := make([]int, n)
+	lowlink := make([]int, n)
+	onStack := make([]bool, n)
 	for i := range n {
-		if remCopy[i] == 0 {
-			frontier = append(frontier, i)
+		tIndex[i] = -1
+	}
+	var stack []int
+	e.sccID = make([]int, n)
+	var strongConnect func(v int)
+	strongConnect = func(v int) {
+		tIndex[v] = nextIndex
+		lowlink[v] = nextIndex
+		nextIndex++
+		stack = append(stack, v)
+		onStack[v] = true
+		for _, w := range e.deps[v] {
+			if tIndex[w] == -1 {
+				strongConnect(w)
+				if lowlink[w] < lowlink[v] {
+					lowlink[v] = lowlink[w]
+				}
+			} else if onStack[w] {
+				if tIndex[w] < lowlink[v] {
+					lowlink[v] = tIndex[w]
+				}
+			}
+		}
+		if lowlink[v] == tIndex[v] {
+			sid := len(e.sccMembers)
+			var members []int
+			for {
+				w := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				onStack[w] = false
+				e.sccID[w] = sid
+				members = append(members, w)
+				if w == v {
+					break
+				}
+			}
+			e.sccMembers = append(e.sccMembers, members)
 		}
 	}
-	ranked := make([]bool, n)
+	for i := range n {
+		if tIndex[i] == -1 {
+			strongConnect(i)
+		}
+	}
+
+	numSCC := len(e.sccMembers)
+	e.sccDeps = make([][]int, numSCC)
+	e.sccRemImporters = make([]int, numSCC)
+	e.sccRemFiles = make([]int, numSCC)
+	e.sccEvicted = make([]bool, numSCC)
+	e.sccRank = make([]int, numSCC)
+	e.sccBytes = make([]int, numSCC)
+	for s, members := range e.sccMembers {
+		e.sccRemFiles[s] = len(members)
+		seen := map[int]bool{}
+		for _, v := range members {
+			e.sccBytes[s] += e.fileSize[v]
+			for _, w := range e.deps[v] {
+				sd := e.sccID[w]
+				if sd != s && !seen[sd] {
+					seen[sd] = true
+					e.sccDeps[s] = append(e.sccDeps[s], sd)
+					e.sccRemImporters[sd]++
+				}
+			}
+		}
+	}
+
+	// Reverse-topological rank on the condensed SCC DAG (0 = leaf SCC with zero external importers).
+	remCopy := slices.Clone(e.sccRemImporters)
+	curRank := 0
+	var frontier []int
+	for s := range numSCC {
+		if remCopy[s] == 0 {
+			frontier = append(frontier, s)
+		}
+	}
+	ranked := make([]bool, numSCC)
 	for len(frontier) > 0 {
 		var next []int
-		for _, i := range frontier {
-			if ranked[i] {
+		for _, s := range frontier {
+			if ranked[s] {
 				continue
 			}
-			ranked[i] = true
-			e.rank[i] = curRank
-			for _, d := range e.deps[i] {
+			ranked[s] = true
+			e.sccRank[s] = curRank
+			for _, d := range e.sccDeps[s] {
 				remCopy[d]--
 				if remCopy[d] == 0 && !ranked[d] {
 					next = append(next, d)
@@ -336,60 +414,73 @@ func newAstEvictor(program *compiler.Program, files []*ast.SourceFile, canDrop f
 		curRank++
 		frontier = next
 	}
-	for i := range n {
-		if !ranked[i] {
-			e.rank[i] = curRank
-		}
-	}
 	return e
 }
 
 func (e *astEvictor) sortIndices(indices []int) {
 	slices.SortFunc(indices, func(a, b int) int {
-		if e.rank[a] != e.rank[b] {
-			return e.rank[a] - e.rank[b]
+		sa, sb := e.sccID[a], e.sccID[b]
+		if e.sccRank[sa] != e.sccRank[sb] {
+			return e.sccRank[sa] - e.sccRank[sb]
+		}
+		if e.sccBytes[sa] != e.sccBytes[sb] {
+			return e.sccBytes[sb] - e.sccBytes[sa]
+		}
+		if sa != sb {
+			return sa - sb
 		}
 		return e.fileSize[b] - e.fileSize[a]
 	})
 }
 
-// evictWave runs single-threaded at a wave barrier when no checkers are alive.
-func (e *astEvictor) evictWave(wave []int, results []*fileResult) {
+// evictWave runs single-threaded at a wave barrier when no checkers are alive, returning how many
+// files had their AST and binder data released.
+func (e *astEvictor) evictWave(wave []int, results []*fileResult) int {
 	if e.stopped {
-		return
+		return 0
 	}
 	for _, i := range wave {
 		res := results[i]
 		if res == nil || res.panic != "" || hasErrors(res.preEmitDiagnostics) || hasErrors(res.transformDiagnostics) {
 			e.stopped = true
-			return
+			return 0
 		}
 	}
 	var queue []int
 	for _, i := range wave {
-		e.done[i] = true
-		if e.remImporters[i] == 0 && !e.evicted[i] {
-			queue = append(queue, i)
-		}
-	}
-	for len(queue) > 0 {
-		curr := queue[0]
-		queue = queue[1:]
-		if e.evicted[curr] {
+		if e.done[i] {
 			continue
 		}
-		e.evicted[curr] = true
-		if !e.pin[curr] && (e.canDrop == nil || e.canDrop(e.files[curr])) {
-			e.files[curr].DropBodyAndBinder()
-			e.evictedAny = true
+		e.done[i] = true
+		s := e.sccID[i]
+		e.sccRemFiles[s]--
+		if e.sccRemFiles[s] == 0 && e.sccRemImporters[s] == 0 && !e.sccEvicted[s] {
+			queue = append(queue, s)
 		}
-		for _, d := range e.deps[curr] {
-			e.remImporters[d]--
-			if e.remImporters[d] == 0 && e.done[d] && !e.evicted[d] {
+	}
+	evicted := 0
+	for len(queue) > 0 {
+		s := queue[0]
+		queue = queue[1:]
+		if e.sccEvicted[s] {
+			continue
+		}
+		e.sccEvicted[s] = true
+		for _, v := range e.sccMembers[s] {
+			if !e.pin[v] && (e.canDrop == nil || e.canDrop(e.files[v])) {
+				e.files[v].DropBodyAndBinder()
+				e.evictedAny = true
+				evicted++
+			}
+		}
+		for _, d := range e.sccDeps[s] {
+			e.sccRemImporters[d]--
+			if e.sccRemImporters[d] == 0 && e.sccRemFiles[d] == 0 && !e.sccEvicted[d] {
 				queue = append(queue, d)
 			}
 		}
 	}
+	return evicted
 }
 
 // checkAndTransformFiles type-checks, transforms, renders, and (when incremental) computes the builder
@@ -554,34 +645,30 @@ func checkAndTransformFiles(
 			if numWorkers == 1 || len(wave) <= 1 {
 				runWorker(wave)
 			} else {
-				// Greedy LPT bin packing by file size so workers finish each wave barrier together.
-				sorted := slices.Clone(wave)
-				slices.SortFunc(sorted, func(a, b int) int {
-					return len(files[b].Text()) - len(files[a].Text())
-				})
-				sub := make([][]int, numWorkers)
-				loads := make([]int, numWorkers)
-				for _, idx := range sorted {
-					best := 0
-					for w := 1; w < numWorkers; w++ {
-						if loads[w] < loads[best] {
-							best = w
-						}
-					}
-					sub[best] = append(sub[best], idx)
-					loads[best] += len(files[idx].Text()) + 256
+				// Partition the wave using the program's module-graph partitioner so workers keep
+				// directory/import locality instead of duplicating shared types across checkers.
+				waveSourceFiles := make([]*ast.SourceFile, len(wave))
+				for k, idx := range wave {
+					waveSourceFiles[k] = files[idx]
 				}
+				subBuckets := proxyProgram.PartitionFilesForCheckers(waveSourceFiles)
 				var wg sync.WaitGroup
-				for _, indices := range sub {
-					if len(indices) == 0 {
+				for _, relIndices := range subBuckets {
+					if len(relIndices) == 0 {
 						continue
 					}
-					wg.Go(func() { runWorker(indices) })
+					absIndices := make([]int, len(relIndices))
+					for k, r := range relIndices {
+						absIndices[k] = wave[r]
+					}
+					wg.Go(func() { runWorker(absIndices) })
 				}
 				wg.Wait()
 			}
 			if evictor != nil {
-				evictor.evictWave(wave, results)
+				if evictor.evictWave(wave, results) > 0 && start < len(order) {
+					runtime.GC()
+				}
 			}
 		}
 		return
@@ -820,7 +907,7 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 					inc.computeOriginalSignatures(ctx, transformed)
 				}
 				program.ReleaseCheckers()
-				if len(sourceFiles) >= 50 {
+				if waveFiles, _ := checkerWaveLimits(len(sourceFiles)); waveFiles > 0 {
 					runtime.GC()
 				}
 				proxyProgram = BuildProxyProgram(program, transformed, pluginOptions.ParseTransformed)
@@ -856,11 +943,13 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 		LogService.WriteLineIfVerbose(fmt.Sprintf("incremental: compiling %d/%d files", len(proxyFiles), len(allSourceFiles)))
 		inc.session.lastCompiled = len(proxyFiles)
 	}
-	// On large non-declaration one-shot builds, drop replaced original ASTs and enable reverse-topological
-	// AST eviction of finished proxy files so peak live heap stays bounded during checkAndTransformFiles.
+	// On large non-declaration one-shot builds, drop replaced original ASTs. When wave recycling
+	// is active (--lowMemory / GOBLOX_CHECKER_WAVE>0), also enable Tarjan SCC AST eviction so peak
+	// live heap drops across waves during checkAndTransformFiles.
 	droppedOriginal := false
 	var evictor *astEvictor
-	canEvict := !compilerOptions.GetEmitDeclarations() && len(proxyFiles) >= 150 && (inc == nil || !inc.session.Memory) && os.Getenv("GOBLOX_EVICT_ASTS") != "0"
+	waveFiles, _ := checkerWaveLimits(len(proxyFiles))
+	canEvict := waveFiles > 0 && !compilerOptions.GetEmitDeclarations() && (inc == nil || !inc.session.Memory) && os.Getenv("GOBLOX_EVICT_ASTS") != "0"
 	if canEvict {
 		if inc != nil {
 			inc.prepareBeforeEvict(program, proxyProgram, allSourceFiles, true)
@@ -893,7 +982,7 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 			}
 		}
 	}
-	if droppedOriginal && len(allSourceFiles) >= 50 {
+	if droppedOriginal && waveFiles > 0 {
 		runtime.GC()
 	}
 	var reloadedOrigProgram *compiler.Program

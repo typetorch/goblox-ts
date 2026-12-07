@@ -219,6 +219,7 @@ func runPluginsPerChecker(ctx context.Context, program *compiler.Program, plugin
 			}
 		}
 
+		pluginWave := max(waveFiles, 350)
 		buckets := program.PartitionFilesForCheckers(files)
 		var wg sync.WaitGroup
 		for _, indices := range buckets {
@@ -227,7 +228,7 @@ func runPluginsPerChecker(ctx context.Context, program *compiler.Program, plugin
 				var wavePlugins []Plugin
 				waveCount := 0
 				for _, i := range indices {
-					if c == nil || waveCount >= waveFiles {
+					if c == nil || waveCount >= pluginWave {
 						c = nil
 						wavePlugins = nil
 						c = program.NewStandaloneChecker()

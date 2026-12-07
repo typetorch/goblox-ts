@@ -7,6 +7,8 @@ package incremental
 import (
 	"context"
 	"fmt"
+	"os"
+	"strconv"
 	"sync"
 
 	"github.com/microsoft/typescript-go/internal/ast"
@@ -175,14 +177,23 @@ func (p *Program) computeMissingSignaturesFiltered(ctx context.Context, allow fu
 	}
 	newLine := p.program.Options().NewLine.GetNewLineCharacter()
 	buckets := p.program.PartitionFilesForCheckers(todo)
+	sigWaveSize := 0
+	if len(todo) >= 150 {
+		if raw := os.Getenv("GOBLOX_CHECKER_WAVE"); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				sigWaveSize = n
+			}
+		} else if os.Getenv("GOBLOX_LOW_MEMORY") == "1" {
+			sigWaveSize = 200
+		}
+	}
 	runBucket := func(indices []int) {
 		writer := printer.NewTextWriter(newLine, 0)
-		if len(todo) >= 150 {
-			const waveSize = 150
+		if sigWaveSize > 0 {
 			var c *checker.Checker
 			waveCount := 0
 			for _, idx := range indices {
-				if c == nil || waveCount >= waveSize {
+				if c == nil || waveCount >= sigWaveSize {
 					if c != nil {
 						c.DisableExpressionTypeCache()
 					}

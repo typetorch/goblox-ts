@@ -79,6 +79,7 @@ type buildFlags struct {
 	noIncremental *bool
 	emitFirst     *bool
 	noHandoff     *bool
+	lowMemory     *bool
 	// hibernateAfter is how long a watcher idles before it drops its in-memory state
 	hibernateAfter *time.Duration
 }
@@ -113,6 +114,7 @@ func newBuildFlags() *buildFlags {
 	f.emitFirst = flags.Bool("emitFirst", false, "in watch mode, write the files without errors and report the errors after (goblox only)")
 	f.hibernateAfter = flags.Duration("hibernateAfter", time.Hour, "watch mode: after this long without a build, drop the in-memory state until the next change, 0 = never (goblox only)")
 	f.noHandoff = flags.Bool("noHandoff", false, "build in this process, even when a `goblox -w` of the project could build it (goblox only)")
+	f.lowMemory = flags.Bool("lowMemory", false, "keep peak memory below ~400 MB via wave checker recycling and AST eviction, at higher wall time (goblox only)")
 	flags.Usage = func() {
 		fmt.Fprintf(flags.Output(), "%s\n\nUsage: goblox [build|watch] [flags]\n       goblox check [flags]\n\nFlags:\n", versionString())
 		flags.PrintDefaults()
@@ -190,7 +192,7 @@ func runBuild(args []string) int {
 	flags.Visit(func(f *flag.Flag) {
 		getter := f.Value.(flag.Getter)
 		switch f.Name {
-		case "project", "p", "checkers", "timing", "cpuprofile", "memprofile", "logTruncatedPaths", "usePolling", "noIncremental", "emitFirst", "noHandoff", "hibernateAfter":
+		case "project", "p", "checkers", "timing", "cpuprofile", "memprofile", "logTruncatedPaths", "usePolling", "noIncremental", "emitFirst", "noHandoff", "lowMemory", "hibernateAfter":
 			return
 		case "w", "watch":
 			watch = getter.Get().(bool)
@@ -203,13 +205,23 @@ func runBuild(args []string) int {
 		}
 	})
 
+	lowMemory := *f.lowMemory || os.Getenv("GOBLOX_LOW_MEMORY") == "1"
+	checkers := *f.checkers
+	if lowMemory {
+		_ = os.Setenv("GOBLOX_LOW_MEMORY", "1")
+		project.TuneLowMemoryGC()
+		if checkers == 0 {
+			checkers = 1
+		}
+	}
+
 	opts := project.BuildOptions{
 		EmitFirst:        *f.emitFirst,
 		Project:          *f.projectPath,
 		CurrentDirectory: cwd,
 		FS:               fs,
 		Overrides:        overrides,
-		Checkers:         *f.checkers,
+		Checkers:         checkers,
 	}
 	if !*f.noIncremental {
 		opts.Incremental = &project.IncrementalSession{Persist: true}
