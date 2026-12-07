@@ -136,7 +136,7 @@ func computeExportSig(fileName string, dtsText string, hasDiag bool, salt string
 				return &fileExportSig{WholeOnly: true}
 			}
 		case ast.KindModuleDeclaration:
-			if stmt.Flags&ast.NodeFlagsGlobalAugmentation != 0 || (stmt.Name() != nil && ast.IsStringLiteral(stmt.Name())) {
+			if ast.IsGlobalScopeAugmentation(stmt) || (stmt.Name() != nil && ast.IsStringLiteral(stmt.Name())) {
 				return &fileExportSig{WholeOnly: true}
 			}
 			var defs []string
