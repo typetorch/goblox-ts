@@ -3,8 +3,10 @@ package project
 import (
 	"context"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/core"
+	"github.com/microsoft/typescript-go/internal/execute/incremental"
 	"github.com/microsoft/typescript-go/internal/parser"
 	"github.com/microsoft/typescript-go/internal/tspath"
 )
@@ -181,7 +184,7 @@ func incrementalTestTsconfig(plugins bool, extra string) string {
 `
 }
 
-func newIncrementalFixture(t *testing.T, rbxts string, plugins bool, persist bool) *incrementalFixture {
+func newIncrementalFixture(t *testing.T, rbxts string, plugins bool, persist bool, declarations bool) *incrementalFixture {
 	t.Helper()
 	dir := t.TempDir()
 	// expand 8.3 short names (C:/Users/PHASEN~1) so paths match the ones the program sees
@@ -197,7 +200,7 @@ func newIncrementalFixture(t *testing.T, rbxts string, plugins bool, persist boo
 	for name, text := range map[string]string{
 		"package.json":         `{ "name": "fixture" }`,
 		"default.project.json": incrementalTestProjectJSON,
-		"tsconfig.json":        incrementalTestTsconfig(plugins, ""),
+		"tsconfig.json":        incrementalTestTsconfig(plugins, declarationOptions(declarations)),
 		"src/shared/globals.d.ts": "declare function double(value: number): number;\n" +
 			"declare const GLOBAL_LIMIT: number;\n",
 		"src/shared/types.ts": "export interface Item {\n\tid: number;\n}\n",
@@ -307,6 +310,15 @@ func (f *incrementalFixture) check(step string) *EmitResult {
 	return result
 }
 
+// withoutProgram checks whether the last build was a no-change build without a program, which only a one-shot
+// build (persist) of a project without declaration assets resolved through baseUrl does.
+func (f *incrementalFixture) withoutProgram(step string, want bool) {
+	f.t.Helper()
+	if f.session.lastWithoutProgram != want {
+		f.t.Errorf("%s: without a program = %v, want %v", step, f.session.lastWithoutProgram, want)
+	}
+}
+
 func (f *incrementalFixture) compiled(step string, atMost int) {
 	f.t.Helper()
 	if f.session.lastCompiled > atMost {
@@ -324,6 +336,14 @@ func (f *incrementalFixture) wantErrorIn(step string, result *EmitResult, fileNa
 	f.t.Errorf("%s: no diagnostic in %s: %v", step, fileName, diagnosticLines(result.Diagnostics))
 }
 
+// declarationOptions are the tsconfig options that emit declaration files and their maps, when declarations is set.
+func declarationOptions(declarations bool) string {
+	if !declarations {
+		return ""
+	}
+	return `"declaration": true, "declarationMap": true,`
+}
+
 func TestIncrementalFixtures(t *testing.T) { //nolint:paralleltest // Build uses the global LogService and DiagnosticService.
 	oracle := os.Getenv("GOBLOX_ORACLE")
 	if oracle == "" {
@@ -337,15 +357,17 @@ func TestIncrementalFixtures(t *testing.T) { //nolint:paralleltest // Build uses
 
 	for _, plugins := range []bool{false, true} { //nolint:paralleltest // Build uses the global LogService and DiagnosticService.
 		for _, persist := range []bool{false, true} {
-			t.Run(fmt.Sprintf("plugins=%v,persist=%v", plugins, persist), func(t *testing.T) {
-				runIncrementalFixtures(t, rbxts, plugins, persist)
-			})
+			for _, declarations := range []bool{false, true} {
+				t.Run(fmt.Sprintf("plugins=%v,persist=%v,declarations=%v", plugins, persist, declarations), func(t *testing.T) {
+					runIncrementalFixtures(t, rbxts, plugins, persist, declarations)
+				})
+			}
 		}
 	}
 }
 
-func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bool) {
-	f := newIncrementalFixture(t, rbxts, plugins, persist)
+func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bool, declarations bool) {
+	f := newIncrementalFixture(t, rbxts, plugins, persist, declarations)
 	dir := f.dir
 
 	f.check("cold")
@@ -362,6 +384,48 @@ func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bo
 	if len(result.EmittedFiles) != 0 {
 		t.Errorf("no change: wrote %v", result.EmittedFiles)
 	}
+	// the fixture's globals.d.ts is a declaration asset with declarations, and its baseUrl needs the program
+	fast := persist && !declarations
+	f.withoutProgram("no change", fast)
+
+	// the program's files outside of the tsconfig's
+	typesFile := "node_modules/@rbxts/compiler-types/types/core.d.ts"
+	typesText := readTestFile(t, dir, typesFile)
+	writeTestFile(t, dir, typesFile, typesText+"\ndeclare global {\n\tconst TYPES_EXTRA: number;\n}\n")
+	f.check("changed type package")
+	f.withoutProgram("changed type package", false)
+	writeTestFile(t, dir, typesFile, typesText)
+	f.check("changed type package, back")
+	f.withoutProgram("changed type package, back", false)
+	f.check("changed type package, built again")
+	f.withoutProgram("changed type package, built again", fast)
+	f.compiled("changed type package, built again", 0)
+
+	// a package in a type root, which the tsconfig's types leave out
+	writeTestFile(t, dir, "node_modules/@rbxts/extra/index.d.ts", "declare global {\n\tconst EXTRA: number;\n}\n")
+	f.check("added type package")
+	f.withoutProgram("added type package", false)
+	f.compiled("added type package", 0)
+	if err := os.RemoveAll(filepath.Join(dir, "node_modules/@rbxts/extra")); err != nil {
+		t.Fatal(err)
+	}
+	f.check("removed type package")
+	// the no-change build with the program saved the folder with the package
+	f.withoutProgram("removed type package", false)
+	f.compiled("removed type package", 0)
+	f.check("removed type package, built again")
+	f.withoutProgram("removed type package, built again", fast)
+
+	// a type package's package.json decides which of its files the program has
+	packageFile := "node_modules/@rbxts/compiler-types/package.json"
+	packageText := readTestFile(t, dir, packageFile)
+	writeTestFile(t, dir, packageFile, packageText+"\n")
+	f.check("changed package.json")
+	f.withoutProgram("changed package.json", false)
+	f.compiled("changed package.json", 0)
+	f.check("changed package.json, built again")
+	f.withoutProgram("changed package.json, built again", fast)
+	writeTestFile(t, dir, packageFile, packageText)
 
 	// edits that reach one file
 	editTestFile(t, dir, "src/client/quiet.ts", "export const QUIET = 1;", "// a comment\nexport const QUIET = 1;")
@@ -371,7 +435,8 @@ func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bo
 	editTestFile(t, dir, "src/client/quiet.ts", "QUIET = 1", "QUIET = 2")
 	result = f.check("leaf edit")
 	f.compiled("leaf edit", 1)
-	if len(result.EmittedFiles) != 1 {
+	// the Luau, and the d.ts (QUIET's literal type) but not its unchanged map
+	if wantWrites := map[bool]int{false: 1, true: 2}[declarations]; len(result.EmittedFiles) != wantWrites {
 		t.Errorf("leaf edit: wrote %v", result.EmittedFiles)
 	}
 
@@ -400,6 +465,29 @@ func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bo
 	f.check("type-only")
 	f.compiled("type-only", 2)
 
+	// an inferred type in a dependent's declaration (other.ts: VALUE = TYPED_PORT + 1)
+	editTestFile(t, dir, "src/shared/net.ts", "TYPED_PORT: number = 6", "TYPED_PORT: string = \"6\"")
+	f.check("shared type in a dependent's declaration")
+	if declarations && !strings.Contains(readTestFile(t, dir, "out/server/other.d.ts"), "VALUE: string") {
+		t.Errorf("shared type in a dependent's declaration:\n%s", readTestFile(t, dir, "out/server/other.d.ts"))
+	}
+	editTestFile(t, dir, "src/shared/net.ts", "TYPED_PORT: string = \"6\"", "TYPED_PORT: number = 6")
+	f.check("shared type in a dependent's declaration, back")
+
+	if declarations {
+		// declaration outputs are checked like the Luau ones
+		for _, name := range []string{"out/server/other.d.ts", "out/server/other.d.ts.map"} {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+				t.Fatal(err)
+			}
+			f.check("deleted " + name)
+			f.compiled("deleted "+name, 1)
+		}
+		writeTestFile(t, dir, "out/client/quiet.d.ts", "export declare const QUIET: 99;\n")
+		f.check("edited declaration output")
+		f.compiled("edited declaration output", 1)
+	}
+
 	// the file list
 	writeTestFile(t, dir, "src/client/added.ts", "export const ADDED = 1;\n")
 	f.check("added file")
@@ -422,6 +510,21 @@ func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bo
 		t.Fatal(err)
 	}
 	f.check("deleted file")
+
+	// a watch session keeps the re-printed files for its next builds, until they are deleted; a one-shot build none
+	writeTestFile(t, dir, "src/client/gone.ts", "export const GONE = double(1);\n")
+	f.check("re-printed file")
+	gone := tspath.ToPath(filepath.ToSlash(filepath.Join(dir, "src/client/gone.ts")), "", DefaultFS().UseCaseSensitiveFileNames())
+	if _, kept := f.session.proxyFiles.Load(gone); plugins && !persist && !kept || persist && kept {
+		t.Errorf("re-printed file: kept in the session = %v", kept)
+	}
+	if err := os.Remove(filepath.Join(dir, "src/client/gone.ts")); err != nil {
+		t.Fatal(err)
+	}
+	f.check("re-printed file deleted")
+	if _, kept := f.session.proxyFiles.Load(gone); kept {
+		t.Errorf("re-printed file deleted: still kept in the session")
+	}
 
 	// JSON is a program file and an asset
 	writeTestFile(t, dir, "src/shared/data.json", `{ "size": 1 }`)
@@ -520,14 +623,24 @@ func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bo
 	writeTestFile(t, dir, "out/client/quiet.luau", "-- not what the compiler wrote\n")
 	f.check("changed output")
 	f.compiled("changed output", 1)
+	f.withoutProgram("changed output", false)
 	if err := os.Remove(filepath.Join(dir, "out/client/quiet.luau")); err != nil {
 		t.Fatal(err)
 	}
 	f.check("deleted output")
 	f.compiled("deleted output", 1)
+	f.withoutProgram("deleted output", false)
 	writeTestFile(t, dir, "out/client/stray.luau", "-- not an output\n")
 	f.check("stray output")
 	f.compiled("stray output", 0)
+	f.withoutProgram("stray output", fast)
+	if _, err := os.Stat(filepath.Join(dir, "out/client/stray.luau")); err == nil {
+		t.Errorf("stray output: out/client/stray.luau was not removed")
+	}
+
+	if persist && plugins {
+		checkPrintedBlobs(t, f)
+	}
 
 	if persist {
 		cachePath := filepath.Join(dir, "out", "tsconfig.goblox.tsbuildinfo")
@@ -561,6 +674,108 @@ func runIncrementalFixtures(t *testing.T, rbxts string, plugins bool, persist bo
 	}
 }
 
+// checkPrintedBlobs: the plugins' printed texts are blobs of node_modules/.cache/goblox, not in the cache file. A
+// missing or corrupt blob makes its file print again, and the blobs no entry refers to are deleted once they
+// outnumber the live ones.
+func checkPrintedBlobs(t *testing.T, f *incrementalFixture) {
+	t.Helper()
+	dir := f.dir
+	dirs, err := filepath.Glob(filepath.Join(dir, "node_modules", ".cache", "goblox", "*"))
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("blob directories: %v, %v", dirs, err)
+	}
+	blobDir := dirs[0]
+	blobs := func() map[string]string {
+		entries, err := os.ReadDir(blobDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := map[string]string{}
+		for _, entry := range entries {
+			text, err := os.ReadFile(filepath.Join(blobDir, entry.Name()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result[entry.Name()] = string(text)
+		}
+		return result
+	}
+	// a no-change build doesn't read the blobs: each step edits a file the plugins don't print
+	step := 0
+	touch := func() {
+		step++
+		writeTestFile(t, dir, "src/client/quiet.ts", readTestFile(t, dir, "src/client/quiet.ts")+fmt.Sprintf("// blobs %d\n", step))
+	}
+	// the live blobs are the ones the cache file refers to (the others are from earlier edits)
+	cache := readTestFile(t, dir, "out/tsconfig.goblox.tsbuildinfo")
+	if strings.Contains(cache, `"printed"`) {
+		t.Errorf("blobs: the cache file has printed texts")
+	}
+	all := blobs()
+	live := map[string]string{}
+	for _, match := range regexp.MustCompile(`"printedHash":"([0-9a-f]+)"`).FindAllStringSubmatch(cache, -1) {
+		text, ok := all[match[1]]
+		if !ok {
+			t.Fatalf("blobs: %s is missing", match[1])
+		}
+		live[match[1]] = text
+	}
+	if len(live) == 0 {
+		t.Fatal("blobs: none written")
+	}
+	for name, text := range live {
+		if incremental.ComputeHash(text, false) != name {
+			t.Errorf("blobs: %s has another text", name)
+		}
+	}
+	// whether a step wrote the live blobs again
+	hasLive := func() bool {
+		got := blobs()
+		for name, text := range live {
+			if got[name] != text {
+				return false
+			}
+		}
+		return true
+	}
+
+	for name := range all {
+		if err := os.Remove(filepath.Join(blobDir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touch()
+	f.check("blobs: missing")
+	if !hasLive() {
+		t.Errorf("blobs: missing, not written again")
+	}
+	f.check("blobs: written again")
+	f.compiled("blobs: written again", 0)
+
+	for name := range live {
+		if err := os.WriteFile(filepath.Join(blobDir, name), []byte("print(\"not the plugins' text\")\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touch()
+	f.check("blobs: corrupt")
+	if !hasLive() {
+		t.Errorf("blobs: corrupt, not written again")
+	}
+
+	// stale blobs stay until they outnumber the live ones twice
+	for i := range 2*len(live) + 1 {
+		if err := os.WriteFile(filepath.Join(blobDir, fmt.Sprintf("stale%d", i)), []byte("stale\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touch()
+	f.check("blobs: stale")
+	if got := blobs(); !maps.Equal(got, live) {
+		t.Errorf("blobs: stale ones kept: %d blobs, %d live", len(got), len(live))
+	}
+}
+
 // TestEmitFirst: the files without errors are written, the file with the error keeps its output, and the
 // errors don't leave anything behind once they are fixed.
 func TestHibernate(t *testing.T) { //nolint:paralleltest // Build uses the global LogService and DiagnosticService.
@@ -574,7 +789,7 @@ func TestHibernate(t *testing.T) { //nolint:paralleltest // Build uses the globa
 	}
 	for _, plugins := range []bool{false, true} { //nolint:paralleltest // Build uses the global LogService and DiagnosticService.
 		t.Run(fmt.Sprintf("plugins=%v", plugins), func(t *testing.T) {
-			f := newIncrementalFixture(t, rbxts, plugins, false)
+			f := newIncrementalFixture(t, rbxts, plugins, false, false)
 			f.watchPersist = true
 			dir := f.dir
 			f.check("cold")
@@ -609,7 +824,7 @@ func TestEmitFirst(t *testing.T) { //nolint:paralleltest // Build uses the globa
 	if _, err := os.Stat(filepath.Join(rbxts, "compiler-types")); err != nil {
 		t.Skipf("no @rbxts/compiler-types in the oracle (set GOBLOX_ORACLE): %v", err)
 	}
-	f := newIncrementalFixture(t, rbxts, false, false)
+	f := newIncrementalFixture(t, rbxts, false, false, false)
 	f.watchPersist = true
 	dir := f.dir
 	f.check("cold")

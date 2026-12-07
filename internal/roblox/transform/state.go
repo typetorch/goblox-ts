@@ -457,10 +457,12 @@ func (s *TransformState) sourceComments(pos int) *luau.List {
 	return result
 }
 
-// GetType is the (cached) type of a node, looked up on its outermost parenthesized/asserted form.
+// GetType is the (cached) type of a node, looked up on its outermost parenthesized/asserted form. The cache is
+// keyed by that form too, so `x` and the `(x)`, `x!` or `x as T` around it share one query.
 func (s *TransformState) GetType(node *ast.Node) *checker.Type {
-	return getOrSetDefault(s.getTypeCache, node, func() *checker.Type {
-		return s.TypeChecker.GetTypeAtLocation(skipUpwards(node))
+	outer := skipUpwards(node)
+	return getOrSetDefault(s.getTypeCache, outer, func() *checker.Type {
+		return s.TypeChecker.GetTypeAtLocation(outer)
 	})
 }
 

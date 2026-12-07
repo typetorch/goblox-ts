@@ -245,6 +245,9 @@ func transformFiles(ctx context.Context, program *compiler.Program, renderTime *
 		wg.Go(func() {
 			c, done := program.GetTypeCheckerForFileExclusive(ctx, files[g.indices[0]])
 			defer done()
+			// the files are checked: from here on the checker only answers the transform's type queries
+			c.EnableExpressionTypeCache()
+			defer c.DisableExpressionTypeCache()
 
 			var services *transform.TransformServices
 			var servicesPanic string
@@ -261,6 +264,7 @@ func transformFiles(ctx context.Context, program *compiler.Program, renderTime *
 			for _, i := range g.indices {
 				file := files[i]
 				result := results[i]
+				c.ClearExpressionTypeCache()
 				if servicesPanic != "" {
 					result.panic = servicesPanic
 					continue
@@ -331,6 +335,7 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 	if inc != nil && !transform.DiagnosticService.HasErrors() && inc.upToDate(program, sourceFiles) {
 		LogService.WriteLineIfVerbose("incremental: nothing changed")
 		inc.session.lastCompiled = 0
+		inc.refreshUpToDate()
 		for _, warning := range inc.old.rojoWarnings {
 			LogService.Warn(warning)
 		}
@@ -455,11 +460,17 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 				}
 			}
 			proxyProgram = result.Program
-			if inc != nil {
-				// the original program's checkers are idle from here on
-				inc.precomputeOriginalSignatures(ctx, proxyProgram)
-				// every return waits for them, so no build leaves them reading its program
-				defer inc.originalSignatures.Wait()
+			if inc != nil && inc.session.Memory {
+				inc.pruneProxyFiles(proxyProgram)
+			}
+			if proxyProgram != program {
+				if inc != nil {
+					// the last work of the original program's checkers: the d.ts signatures the next build compares with
+					inc.computeOriginalSignatures(ctx)
+				}
+				// free what they resolved before the proxy program's checkers fill theirs (a later query, if any, creates
+				// new ones)
+				program.ReleaseCheckers()
 			}
 		}
 	}
@@ -654,7 +665,19 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 			}
 			emittedFiles = append(emittedFiles, outPath)
 		}
+		var declarationSources map[string]string
+		if inc != nil && inc.old != nil {
+			declarationSources = make(map[string]string, len(fileWriteQueue))
+			for _, write := range fileWriteQueue {
+				declarationPath := declarationOutputPath(proxyProgram, write.sourceFile.FileName())
+				declarationSources[declarationPath] = write.sourceFile.FileName()
+				declarationSources[declarationPath+".map"] = write.sourceFile.FileName()
+			}
+		}
 		for _, write := range declarationWrites {
+			if sourceFileName, ok := declarationSources[write.fileName]; ok && inc.unchangedDeclaration(sourceFileName, write.fileName, write.text) {
+				continue
+			}
 			if data.ProjectOptions.WriteOnlyChanged {
 				if existing, err := os.ReadFile(write.fileName); err == nil && string(existing) == write.text {
 					continue
@@ -673,7 +696,7 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 
 	if inc != nil && !hasErrors(diags) {
 		benchmarkIfVerbose("save the incremental state", func() {
-			inc.commit(ctx, program, proxyProgram, allSourceFiles, transformed, proxyFiles, results)
+			inc.commit(ctx, program, proxyProgram, allSourceFiles, transformed, proxyFiles, results, declarationWrites)
 		})
 	}
 

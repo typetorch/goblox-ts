@@ -144,7 +144,7 @@ func RunPlugins(ctx context.Context, program *compiler.Program, plugins []Plugin
 		return result
 	}
 	host := &proxyHost{CompilerHost: program.Host(), program: program, transformed: result.Transformed, parse: opts.ParseTransformed}
-	result.Program = compiler.NewProgram(compiler.ProgramOptions{Config: program.CommandLine(), Host: host})
+	result.Program = compiler.NewProgram(compiler.ProgramOptions{Config: program.CommandLine(), Host: host, CheckSourceFilesOnly: program.CheckSourceFilesOnly()})
 	return result
 }
 

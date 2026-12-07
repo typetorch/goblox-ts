@@ -122,17 +122,18 @@ func loadConfig(opts LoadOptions) (*loadedConfig, []*ast.Diagnostic) {
 }
 
 func (c *loadedConfig) newProgram() *compiler.Program {
-	return c.newProgramWithCache(nil, false)
+	return c.newProgramWithCache(nil, false, false)
 }
 
 // newProgramWithCache creates the program, reusing the unchanged files of cache when it is not nil. verify
-// is SourceFileCache's.
-func (c *loadedConfig) newProgramWithCache(cache *SourceFileCache, verify bool) *compiler.Program {
+// is SourceFileCache's. sourceFilesOnly is compiler.ProgramOptions.CheckSourceFilesOnly: true for a build, which
+// checks only the files it compiles.
+func (c *loadedConfig) newProgramWithCache(cache *SourceFileCache, verify bool, sourceFilesOnly bool) *compiler.Program {
 	var compilerHost compiler.CompilerHost = compiler.NewCachedFSCompilerHost(c.host.cwd, c.host.fs, bundled.LibPath(), c.extendedConfigCache, nil, nil)
 	if cache != nil {
 		compilerHost = &cachingCompilerHost{CompilerHost: compilerHost, cache: cache, verify: verify}
 	}
-	program := compiler.NewProgram(compiler.ProgramOptions{Config: c.config, Host: compilerHost})
+	program := compiler.NewProgram(compiler.ProgramOptions{Config: c.config, Host: compilerHost, CheckSourceFilesOnly: sourceFilesOnly})
 	if cache != nil {
 		cache.prune(program)
 	}

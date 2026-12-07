@@ -75,6 +75,12 @@ func (p *Program) ComputeMissingSignatures(ctx context.Context) {
 	wg.RunAndWait()
 }
 
+// HasChangedFiles reports whether the state has files that changed since it was last checked, which SameFiles
+// never calls the same.
+func (p *Program) HasChangedFiles() bool {
+	return p.snapshot.changedFilesSet.Size() != 0
+}
+
 // SameFiles reports whether program has exactly the files of this state, with the same text.
 func (p *Program) SameFiles(program *compiler.Program) bool {
 	files := program.GetSourceFiles()

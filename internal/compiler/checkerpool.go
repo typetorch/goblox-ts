@@ -383,7 +383,13 @@ func (p *checkerPool) createCheckers() {
 			isDeclarationFile := make([]bool, len(p.program.files))
 			totalBaseWeight := 0
 			declarationBaseWeight := 0
+			sourceFilesOnly := p.program.opts.CheckSourceFilesOnly
 			for i, file := range p.program.files {
+				if sourceFilesOnly && (file.IsDeclarationFile || p.program.IsSourceFileFromExternalLibrary(file)) {
+					// never checked itself: placed after the source files, next to the files that import it
+					isDeclarationFile[i] = true
+					continue
+				}
 				baseWeight := getCheckerAssociationBaseWeight(file.NodeCount, len(file.Text()))
 				totalBaseWeight += baseWeight
 				if file.IsDeclarationFile {
@@ -392,6 +398,19 @@ func (p *checkerPool) createCheckers() {
 				baseWeights[i] = baseWeight
 				importCounts[i] = len(file.Imports())
 				isDeclarationFile[i] = file.IsDeclarationFile
+			}
+			if sourceFilesOnly && totalBaseWeight == 0 {
+				// no source files: weigh every file as usual
+				sourceFilesOnly = false
+				for i, file := range p.program.files {
+					baseWeights[i] = getCheckerAssociationBaseWeight(file.NodeCount, len(file.Text()))
+					totalBaseWeight += baseWeights[i]
+					if file.IsDeclarationFile {
+						declarationBaseWeight += baseWeights[i]
+					}
+					importCounts[i] = len(file.Imports())
+					isDeclarationFile[i] = file.IsDeclarationFile
+				}
 			}
 			policy := getCheckerAssociationPolicy(totalBaseWeight, declarationBaseWeight, checkerCount)
 			if policy.sourceFileWeightMultiplier != 1 {
