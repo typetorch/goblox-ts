@@ -23,13 +23,13 @@ func TuneGC() {
 }
 
 // TuneLowMemoryGC configures tighter GC settings for --lowMemory / GOBLOX_LOW_MEMORY=1 builds
-// targeting < 400 MB peak RSS, unless the caller explicitly set GOGC or GOMEMLIMIT.
+// targeting < 400 MB peak RSS without GC thrashing, unless the caller explicitly set GOGC or GOMEMLIMIT.
 func TuneLowMemoryGC() {
 	if gcFromEnvironment() {
 		return
 	}
 	debug.SetGCPercent(50)
-	debug.SetMemoryLimit(350 << 20)
+	debug.SetMemoryLimit(385 << 20)
 }
 
 // idleGCPercent is the GOGC of a watcher between builds: Go's default. The polls make a little garbage

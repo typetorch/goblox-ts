@@ -117,3 +117,16 @@ func TestStripGeneratedDtsCommentsPreservesLinesAndMetadata(t *testing.T) {
 		t.Errorf("declarations altered:\n%s", stripped)
 	}
 }
+
+func TestIncrementalSymbolsPath(t *testing.T) {
+	t.Parallel()
+
+	got := incrementalSymbolsPath("/proj/out/tsconfig.goblox.tsbuildinfo")
+	want := "/proj/out/tsconfig.goblox.symbols.tsbuildinfo"
+	if got != want {
+		t.Fatalf("incrementalSymbolsPath = %q, want %q", got, want)
+	}
+	if incrementalSymbolsPath("") != "" {
+		t.Fatalf("expected empty path for empty input")
+	}
+}
