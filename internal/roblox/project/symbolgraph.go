@@ -156,21 +156,24 @@ func computeExportSig(fileName string, dtsText string, hasDiag bool, salt string
 				}
 			}
 		case ast.KindImportDeclaration:
-			if clause := stmt.AsImportDeclaration().ImportClause; clause != nil {
-				ic := clause.AsImportClause()
-				if ic.Name() != nil && ic.Name().Text() != "" {
-					defToStmts[ic.Name().Text()] = append(defToStmts[ic.Name().Text()], i)
-				}
-				if nb := ic.NamedBindings; nb != nil {
-					if nb.Kind == ast.KindNamespaceImport {
-						if nb.Name() != nil && nb.Name().Text() != "" {
-							defToStmts[nb.Name().Text()] = append(defToStmts[nb.Name().Text()], i)
-						}
-					} else if nb.Kind == ast.KindNamedImports {
-						for _, el := range nb.Elements() {
-							if el.Name() != nil && el.Name().Text() != "" {
-								defToStmts[el.Name().Text()] = append(defToStmts[el.Name().Text()], i)
-							}
+			clause := stmt.AsImportDeclaration().ImportClause
+			if clause == nil {
+				// Side-effect import (e.g. module augmentation)
+				return &fileExportSig{WholeOnly: true}
+			}
+			ic := clause.AsImportClause()
+			if ic.Name() != nil && ic.Name().Text() != "" {
+				defToStmts[ic.Name().Text()] = append(defToStmts[ic.Name().Text()], i)
+			}
+			if nb := ic.NamedBindings; nb != nil {
+				if nb.Kind == ast.KindNamespaceImport {
+					if nb.Name() != nil && nb.Name().Text() != "" {
+						defToStmts[nb.Name().Text()] = append(defToStmts[nb.Name().Text()], i)
+					}
+				} else if nb.Kind == ast.KindNamedImports {
+					for _, el := range nb.Elements() {
+						if el.Name() != nil && el.Name().Text() != "" {
+							defToStmts[el.Name().Text()] = append(defToStmts[el.Name().Text()], i)
 						}
 					}
 				}

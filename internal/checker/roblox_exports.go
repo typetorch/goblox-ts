@@ -178,8 +178,9 @@ func (c *Checker) DisableExpressionTypeCache() {
 	c.expressionTypeCache = nil
 }
 
-// PruneFileTransientCaches drops file-local control-flow memoization caches after a file is checked and
-// transformed so their entries do not accumulate across hundreds of files in a build.
+// PruneFileTransientCaches drops file-local control-flow and diagnostic memoization caches after a file
+// is checked and transformed, and caps oversized pure relation-result caches so they do not grow unbounded
+// across hundreds of files in a build.
 func (c *Checker) PruneFileTransientCaches() {
 	c.flowTypeCache = nil
 	if len(c.flowLoopCache) > 64 {
@@ -198,6 +199,26 @@ func (c *Checker) PruneFileTransientCaches() {
 		clear(c.flowNodePostSuper)
 	}
 	c.lastFlowNode = nil
+	if len(c.cachedArgumentsReferenced) > 64 {
+		c.cachedArgumentsReferenced = make(map[*ast.Node]bool)
+	} else {
+		clear(c.cachedArgumentsReferenced)
+	}
+	c.reportedUnreachableNodes.Clear()
+	c.nonExistentProperties.Clear()
+	c.typeToStringNodebuilder = nil
+	const maxRelationEntries = 32768
+	for _, rel := range []*Relation{
+		c.assignableRelation,
+		c.subtypeRelation,
+		c.strictSubtypeRelation,
+		c.comparableRelation,
+		c.identityRelation,
+	} {
+		if rel != nil && len(rel.results) > maxRelationEntries {
+			rel.results = nil
+		}
+	}
 }
 
 func (c *Checker) getCachedExpressionType(node *ast.Node) *Type {

@@ -73,27 +73,29 @@ func (p *Program) GetBindAndCheckDiagnosticsWithChecker(ctx context.Context, fil
 }
 
 // EmitBuilderSignatureWithChecker (goblox) emits the builder signature .d.ts of sourceFile using an
-// already-acquired checker and reusable text writer, avoiding per-file WorkGroup and pool allocations.
+// already-acquired exclusive checker and reusable text writer, avoiding per-file WorkGroup and pool allocations.
 func (p *Program) EmitBuilderSignatureWithChecker(fileChecker *checker.Checker, sourceFile *ast.SourceFile, writer printer.EmitTextWriter, writeFile WriteFile) {
 	if writer == nil {
 		writer = printer.NewTextWriter(p.Options().NewLine.GetNewLineCharacter(), 0)
 	} else {
 		writer.Clear()
 	}
-	host := &emitHost{
-		program:      p,
-		emitResolver: fileChecker.GetEmitResolver(),
-	}
-	e := &emitter{
-		writer:     writer,
-		host:       host,
-		sourceFile: sourceFile,
-		emitOnly:   EmitOnlyBuilderSignature,
-		writeFile:  writeFile,
-		tr:         p.opts.Tracing,
-	}
-	e.paths = outputpaths.GetOutputPathsFor(sourceFile, host.Options(), host, outputpaths.ForceEmitPaths{Dts: true})
-	e.emit()
+	fileChecker.WithEmitResolverUnlocked(func(emitResolver *checker.EmitResolver) {
+		host := &emitHost{
+			program:      p,
+			emitResolver: emitResolver,
+		}
+		e := &emitter{
+			writer:     writer,
+			host:       host,
+			sourceFile: sourceFile,
+			emitOnly:   EmitOnlyBuilderSignature,
+			writeFile:  writeFile,
+			tr:         p.opts.Tracing,
+		}
+		e.paths = outputpaths.GetOutputPathsFor(sourceFile, host.Options(), host, outputpaths.ForceEmitPaths{Dts: true})
+		e.emit()
+	})
 }
 
 func (p *ProgramOptions) canUseProjectReferenceSource() bool {

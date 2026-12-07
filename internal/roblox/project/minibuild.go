@@ -241,7 +241,7 @@ func tryIncrementalMiniBuild(
 	newImports := make(map[string]map[string]*fileImportUsage, len(changed))
 	for i, f := range changed {
 		sf := origMini.GetSourceFile(f)
-		if sf == nil || incremental.AffectsGlobalScope(sf) {
+		if sf == nil || incremental.AffectsGlobalScope(sf) || fileNeedsFullSource(sf) != fullCache.Symbols[f].NeedsFullSource {
 			return nil, false, nil
 		}
 		imp := extractImportUsage(origMini, sf)
@@ -440,14 +440,26 @@ func tryIncrementalMiniBuild(
 		LogService.Warn(warning)
 	}
 
+	writeOnlyChanged := data.ProjectOptions.WriteOnlyChanged
 	var emittedFiles []string
 	declarationHashes := map[string]string{}
+	declarationSources := map[string]string{}
 	for i, sf := range changedProxyFiles {
 		f := sf.FileName()
+		if compilerOptions.GetEmitDeclarations() {
+			declPath := declarationOutputPath(proxyMini, f)
+			declarationSources[declPath] = f
+			declarationSources[declPath+".map"] = f
+		}
 		outPath := pathTranslator.GetOutputPath(f)
 		newHash := incremental.ComputeHash(results[i].source, false)
 		oldEntry := fullCache.Files[f]
 		if oldEntry == nil || oldEntry.OutputHash != newHash {
+			if writeOnlyChanged {
+				if existing, err := os.ReadFile(outPath); err == nil && string(existing) == results[i].source {
+					continue
+				}
+			}
 			if err := outputFile(outPath, []byte(results[i].source)); err != nil {
 				return emitResultFailure(err.Error()), true, nil
 			}
@@ -455,7 +467,24 @@ func tryIncrementalMiniBuild(
 		}
 	}
 	for _, dw := range declarationWrites {
-		declarationHashes[dw.fileName] = incremental.ComputeHash(dw.text, false)
+		newHash := incremental.ComputeHash(dw.text, false)
+		declarationHashes[dw.fileName] = newHash
+		if srcFile, ok := declarationSources[dw.fileName]; ok {
+			if oldEntry := fullCache.Files[srcFile]; oldEntry != nil {
+				oldHash := oldEntry.DtsHash
+				if strings.HasSuffix(dw.fileName, ".map") {
+					oldHash = oldEntry.DtsMapHash
+				}
+				if oldHash == newHash {
+					continue
+				}
+			}
+		}
+		if writeOnlyChanged {
+			if existing, err := os.ReadFile(dw.fileName); err == nil && string(existing) == dw.text {
+				continue
+			}
+		}
 		if err := outputFile(dw.fileName, []byte(dw.text)); err != nil {
 			return emitResultFailure(err.Error()), true, nil
 		}

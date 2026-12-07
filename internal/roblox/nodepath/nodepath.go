@@ -31,10 +31,49 @@ func rootOf(p string) string {
 
 func isDriveLetter(c byte) bool { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
 
+// isCleanSegments reports whether p is non-empty, has no leading/trailing "/", no "//", and no "." or ".." segment.
+func isCleanSegments(p string) bool {
+	if len(p) == 0 || p[0] == '/' || p[len(p)-1] == '/' {
+		return false
+	}
+	start := 0
+	for i := 0; i <= len(p); i++ {
+		if i == len(p) || p[i] == '/' {
+			segLen := i - start
+			if segLen == 0 {
+				return false
+			}
+			if segLen == 1 && p[start] == '.' {
+				return false
+			}
+			if segLen == 2 && p[start] == '.' && p[start+1] == '.' {
+				return false
+			}
+			start = i + 1
+		}
+	}
+	return true
+}
+
 // Normalize is path.normalize.
 func Normalize(p string) string {
 	if p == "" {
 		return "."
+	}
+	rLen, drive := rootLen(p)
+	if drive == 0 || (len(p) >= 3 && p[2] == '/') {
+		body := p[rLen:]
+		if len(body) == 0 {
+			if rLen > 0 {
+				return p
+			}
+		} else if body[len(body)-1] == '/' {
+			if isCleanSegments(body[:len(body)-1]) {
+				return p
+			}
+		} else if isCleanSegments(body) {
+			return p
+		}
 	}
 	root := rootOf(p)
 	isAbsolute := root != ""
@@ -57,8 +96,21 @@ func Normalize(p string) string {
 
 // normalizeString resolves . and .. segments, like Node's internal normalizeString.
 func normalizeString(p string, allowAboveRoot bool) string {
-	var out []string
-	for segment := range strings.SplitSeq(p, "/") {
+	if isCleanSegments(p) {
+		return p
+	}
+	var stack [16]string
+	out := stack[:0]
+	for start := 0; start <= len(p); {
+		end := strings.IndexByte(p[start:], '/')
+		var segment string
+		if end < 0 {
+			segment = p[start:]
+			start = len(p) + 1
+		} else {
+			segment = p[start : start+end]
+			start += end + 1
+		}
 		switch segment {
 		case "", ".":
 			continue
@@ -72,21 +124,48 @@ func normalizeString(p string, allowAboveRoot bool) string {
 			out = append(out, segment)
 		}
 	}
+	if len(out) == 0 {
+		return ""
+	}
+	if len(out) == 1 {
+		return out[0]
+	}
 	return strings.Join(out, "/")
 }
 
 // Join is path.join.
 func Join(paths ...string) string {
-	var nonEmpty []string
-	for _, p := range paths {
-		if p != "" {
-			nonEmpty = append(nonEmpty, p)
+	if len(paths) == 2 && paths[0] != "" && paths[1] != "" {
+		p0, p1 := paths[0], paths[1]
+		if p1[0] != '/' && isCleanSegments(p1) {
+			rLen, drive := rootLen(p0)
+			if drive == 0 || (len(p0) >= 3 && p0[2] == '/') {
+				body := p0[rLen:]
+				if len(body) == 0 && rLen > 0 {
+					return p0 + p1
+				}
+				if isCleanSegments(body) {
+					return p0 + "/" + p1
+				}
+				if len(body) > 1 && body[len(body)-1] == '/' && isCleanSegments(body[:len(body)-1]) {
+					return p0 + p1
+				}
+			}
 		}
 	}
-	if len(nonEmpty) == 0 {
+	var sb strings.Builder
+	for _, p := range paths {
+		if p != "" {
+			if sb.Len() > 0 {
+				sb.WriteByte('/')
+			}
+			sb.WriteString(p)
+		}
+	}
+	if sb.Len() == 0 {
 		return "."
 	}
-	return Normalize(strings.Join(nonEmpty, "/"))
+	return Normalize(sb.String())
 }
 
 // Cwd is used by Resolve for relative paths. It defaults to the process's working directory.
@@ -100,6 +179,37 @@ var Cwd = func() string {
 
 // Resolve is path.resolve.
 func Resolve(paths ...string) string {
+	if len(paths) == 1 {
+		p := paths[0]
+		if rLen, drive := rootLen(p); rLen > 0 && (drive == 0 || (len(p) >= 3 && p[2] == '/')) {
+			body := p[rLen:]
+			if len(body) == 0 {
+				return p
+			}
+			if isCleanSegments(body) {
+				return p
+			}
+			if len(body) > 1 && body[len(body)-1] == '/' && isCleanSegments(body[:len(body)-1]) {
+				return p[:len(p)-1]
+			}
+		}
+	} else if len(paths) == 2 && paths[0] != "" && paths[1] != "" {
+		p0, p1 := paths[0], paths[1]
+		if r1, _ := rootLen(p1); r1 == 0 && isCleanSegments(p1) {
+			if r0, d0 := rootLen(p0); r0 > 0 && (d0 == 0 || (len(p0) >= 3 && p0[2] == '/')) {
+				body := p0[r0:]
+				if len(body) == 0 {
+					return p0 + p1
+				}
+				if isCleanSegments(body) {
+					return p0 + "/" + p1
+				}
+				if len(body) > 1 && body[len(body)-1] == '/' && isCleanSegments(body[:len(body)-1]) {
+					return p0 + p1
+				}
+			}
+		}
+	}
 	resolved := ""
 	root := ""
 	for i := len(paths) - 1; i >= -1 && root == ""; i-- {
@@ -113,7 +223,11 @@ func Resolve(paths ...string) string {
 			continue
 		}
 		root = rootOf(p)
-		resolved = p[min(len(root), len(p)):] + "/" + resolved
+		if resolved == "" {
+			resolved = p[min(len(root), len(p)):]
+		} else {
+			resolved = p[min(len(root), len(p)):] + "/" + resolved
+		}
 	}
 	resolved = normalizeString(resolved, root == "")
 	if root != "" {
@@ -138,36 +252,60 @@ func Relative(from, to string) string {
 	if from == to {
 		return ""
 	}
-	fromRoot, toRoot := rootOf(from), rootOf(to)
-	equal := func(a, b string) bool { return a == b }
-	if fromRoot != "/" || toRoot != "/" {
-		if !strings.EqualFold(fromRoot, toRoot) {
+	fromRootLen, fromDrive := rootLen(from)
+	toRootLen, toDrive := rootLen(to)
+	foldCase := fromDrive != 0 || toDrive != 0
+	if foldCase {
+		if fromDrive == 0 || toDrive == 0 || toLowerASCII(fromDrive) != toLowerASCII(toDrive) {
 			return to
 		}
-		equal = strings.EqualFold
 	}
-	fromParts := splitNonEmpty(from[len(fromRoot):])
-	toParts := splitNonEmpty(to[len(toRoot):])
-	i := 0
-	for i < len(fromParts) && i < len(toParts) && equal(fromParts[i], toParts[i]) {
-		i++
+	fromRest := from[fromRootLen:]
+	toRest := to[toRootLen:]
+	for {
+		fromSeg, nextFrom := nextSegment(fromRest)
+		toSeg, nextTo := nextSegment(toRest)
+		if fromSeg == "" || toSeg == "" {
+			break
+		}
+		if fromSeg != toSeg && !(foldCase && strings.EqualFold(fromSeg, toSeg)) {
+			break
+		}
+		fromRest = nextFrom
+		toRest = nextTo
 	}
-	var out []string
-	for range fromParts[i:] {
-		out = append(out, "..")
+	// Strip leading slashes from remaining toRest (Resolved paths have no "//" or trailing "/").
+	for len(toRest) > 0 && toRest[0] == '/' {
+		toRest = toRest[1:]
 	}
-	out = append(out, toParts[i:]...)
-	return strings.Join(out, "/")
-}
-
-func splitNonEmpty(p string) []string {
-	var parts []string
-	for s := range strings.SplitSeq(p, "/") {
-		if s != "" {
-			parts = append(parts, s)
+	upCount := 0
+	for fromRest != "" {
+		var seg string
+		seg, fromRest = nextSegment(fromRest)
+		if seg != "" {
+			upCount++
 		}
 	}
-	return parts
+	if upCount == 0 {
+		return toRest
+	}
+	var sb strings.Builder
+	size := upCount*3 - 1
+	if toRest != "" {
+		size += 1 + len(toRest)
+	}
+	sb.Grow(size)
+	for i := range upCount {
+		if i > 0 {
+			sb.WriteByte('/')
+		}
+		sb.WriteString("..")
+	}
+	if toRest != "" {
+		sb.WriteByte('/')
+		sb.WriteString(toRest)
+	}
+	return sb.String()
 }
 
 // Dirname is path.dirname.
