@@ -193,7 +193,13 @@ func tryIncrementalMiniBuild(
 	}
 
 	var fullCache incrementalCache
-	if json.Unmarshal(cacheBody, &fullCache) != nil || fullCache.UpToDate == nil || fullCache.Files == nil || len(fullCache.Symbols) == 0 {
+	if json.Unmarshal(cacheBody, &fullCache) != nil || fullCache.UpToDate == nil || fullCache.Files == nil {
+		return nil, false, nil
+	}
+	if len(fullCache.Symbols) == 0 {
+		fullCache.Symbols = readIncrementalSymbols(cachePath, fullCache.Key)
+	}
+	if len(fullCache.Symbols) == 0 {
 		return nil, false, nil
 	}
 	if len(fullCache.Proxy) == 0 {
@@ -430,7 +436,7 @@ func tryIncrementalMiniBuild(
 
 	results := make([]*fileResult, len(changedProxyFiles))
 	var checkTime, transformTime, renderTime atomic.Int64
-	checkAndTransformFiles(ctx, proxyMini, data, configDiagnostics, globalDiagnostics, nil, &checkTime, &transformTime, &renderTime, func(c *checker.Checker, services *transform.TransformServices, mts *transform.MultiTransformState, file *ast.SourceFile) *transform.TransformState {
+	checkAndTransformFiles(ctx, proxyMini, data, configDiagnostics, globalDiagnostics, nil, nil, &checkTime, &transformTime, &renderTime, func(c *checker.Checker, services *transform.TransformServices, mts *transform.MultiTransformState, file *ast.SourceFile) *transform.TransformState {
 		return transform.NewTransformState(
 			proxyMini,
 			data,
@@ -718,10 +724,19 @@ func tryIncrementalMiniBuild(
 		if patchErr != nil {
 			LogService.WriteLineIfVerbose("incremental: mini-build patch failed: " + patchErr.Error())
 			_ = os.Remove(cachePath)
-		} else if body, marshalErr := json.Marshal(&fullCache, json.Deterministic(true)); marshalErr != nil {
+			_ = os.Remove(incrementalSymbolsPath(cachePath))
+		} else if symErr := writeIncrementalSymbols(cachePath, fullCache.Key, fullCache.Symbols); symErr != nil {
 			_ = os.Remove(cachePath)
-		} else if writeErr := writeIncrementalCacheBody(cachePath, body); writeErr != nil {
-			_ = os.Remove(cachePath)
+			_ = os.Remove(incrementalSymbolsPath(cachePath))
+		} else {
+			fullCache.Symbols = nil
+			if body, marshalErr := json.Marshal(&fullCache, json.Deterministic(true)); marshalErr != nil {
+				_ = os.Remove(cachePath)
+				_ = os.Remove(incrementalSymbolsPath(cachePath))
+			} else if writeErr := writeIncrementalCacheBody(cachePath, body); writeErr != nil {
+				_ = os.Remove(cachePath)
+				_ = os.Remove(incrementalSymbolsPath(cachePath))
+			}
 		}
 	}
 

@@ -111,9 +111,24 @@ func CompilableSourceFiles(program *compiler.Program) []*ast.SourceFile {
 // roblox-ts reprints the files no plugin changed as well. Here those keep their parsed and bound
 // SourceFile, unless reprinting them would change their Luau (see reprintKeepsBlockComments).
 func RunPlugins(ctx context.Context, program *compiler.Program, plugins []Plugin, opts PluginOptions) PluginResult {
-	result := PluginResult{Program: program}
+	transformed, diags := RunPluginsCollect(ctx, program, plugins, opts)
+	result := PluginResult{
+		Program:     program,
+		Transformed: transformed,
+		Diagnostics: diags,
+	}
+	if len(transformed) > 0 {
+		result.Program = BuildProxyProgram(program, transformed, opts.ParseTransformed)
+	}
+	return result
+}
+
+// RunPluginsCollect runs every plugin over the selected files and returns the printed text map and
+// diagnostics without constructing the proxy program yet, allowing callers to compute original
+// signatures and release program checkers before allocating the proxy program's ASTs.
+func RunPluginsCollect(ctx context.Context, program *compiler.Program, plugins []Plugin, opts PluginOptions) (map[string]string, []*ast.Diagnostic) {
 	if len(plugins) == 0 {
-		return result
+		return nil, nil
 	}
 	files := opts.Files
 	if files == nil {
@@ -129,46 +144,52 @@ func RunPlugins(ctx context.Context, program *compiler.Program, plugins []Plugin
 		}
 	}
 
-	result.Transformed = map[string]string{}
+	transformed := map[string]string{}
+	var diagnostics []*ast.Diagnostic
 	for i, file := range files {
 		fileResult := &fileResults[i]
 		if fileResult.panicked {
 			panic(fileResult.panicValue)
 		}
-		result.Diagnostics = append(result.Diagnostics, fileResult.diagnostics...)
+		diagnostics = append(diagnostics, fileResult.diagnostics...)
 		if fileResult.printed {
-			result.Transformed[file.FileName()] = fileResult.text
+			transformed[file.FileName()] = fileResult.text
 		}
 	}
 
-	maps.Copy(result.Transformed, opts.Reused)
+	maps.Copy(transformed, opts.Reused)
+	return transformed, diagnostics
+}
 
-	if len(result.Transformed) == 0 {
-		return result
+// BuildProxyProgram constructs the proxy program with transformed files replaced by their printed text.
+func BuildProxyProgram(program *compiler.Program, transformed map[string]string, parseTransformed func(opts ast.SourceFileParseOptions, text string) *ast.SourceFile) *compiler.Program {
+	if len(transformed) == 0 {
+		return program
 	}
-	host := &proxyHost{CompilerHost: program.Host(), program: program, transformed: result.Transformed, parse: opts.ParseTransformed}
-	replacedPaths := make([]tspath.Path, 0, len(result.Transformed))
-	for fileName := range result.Transformed {
+	host := &proxyHost{CompilerHost: program.Host(), program: program, transformed: transformed, parse: parseTransformed}
+	replacedPaths := make([]tspath.Path, 0, len(transformed))
+	for fileName := range transformed {
 		if sf := program.GetSourceFile(fileName); sf != nil {
 			replacedPaths = append(replacedPaths, sf.Path())
 		}
 	}
-	if len(replacedPaths) == len(result.Transformed) {
+	var proxyProgram *compiler.Program
+	if len(replacedPaths) == len(transformed) {
 		if reused, parsed, ok := program.ReuseProgramWithHost(replacedPaths, host); ok {
-			result.Program = reused
+			proxyProgram = reused
 		} else {
 			host.parsed = parsed
-			result.Program = compiler.NewProgram(compiler.ProgramOptions{Config: program.CommandLine(), Host: host, CheckSourceFilesOnly: program.CheckSourceFilesOnly()})
+			proxyProgram = compiler.NewProgram(compiler.ProgramOptions{Config: program.CommandLine(), Host: host, CheckSourceFilesOnly: program.CheckSourceFilesOnly()})
 		}
 	} else {
-		result.Program = compiler.NewProgram(compiler.ProgramOptions{Config: program.CommandLine(), Host: host, CheckSourceFilesOnly: program.CheckSourceFilesOnly()})
+		proxyProgram = compiler.NewProgram(compiler.ProgramOptions{Config: program.CommandLine(), Host: host, CheckSourceFilesOnly: program.CheckSourceFilesOnly()})
 	}
 	// Release references to the original program, printed texts, and parsed cache now that proxyProgram is built.
 	host.program = nil
 	host.transformed = nil
 	host.parsed = nil
 	host.parse = nil
-	return result
+	return proxyProgram
 }
 
 // pluginFileResult is what the plugins did to one file.
@@ -188,6 +209,54 @@ func runPluginsPerChecker(ctx context.Context, program *compiler.Program, plugin
 		if _, ok := plugin.(ParallelPlugin); !ok {
 			return false
 		}
+	}
+
+	if waveFiles, _ := checkerWaveLimits(len(files)); waveFiles > 0 {
+		// Verify every plugin supports ForChecker before launching standalone wave workers.
+		for _, plugin := range plugins {
+			if plugin.(ParallelPlugin).ForChecker() == nil {
+				return false
+			}
+		}
+
+		buckets := program.PartitionFilesForCheckers(files)
+		var wg sync.WaitGroup
+		for _, indices := range buckets {
+			wg.Go(func() {
+				var c *checker.Checker
+				var wavePlugins []Plugin
+				waveCount := 0
+				for _, i := range indices {
+					if c == nil || waveCount >= waveFiles {
+						c = nil
+						wavePlugins = nil
+						c = program.NewStandaloneChecker()
+						wavePlugins = make([]Plugin, len(plugins))
+						for j, plugin := range plugins {
+							wavePlugins[j] = plugin.(ParallelPlugin).ForChecker()
+						}
+						waveCount = 0
+					}
+					result := &results[i]
+					func() {
+						defer func() {
+							if r := recover(); r != nil {
+								result.panicked = true
+								result.panicValue = r
+							}
+						}()
+						runPluginsOnFile(program, c, wavePlugins, opts, files[i], result)
+					}()
+					c.PruneFileTransientCaches()
+					if result.panicked {
+						return
+					}
+					waveCount++
+				}
+			})
+		}
+		wg.Wait()
+		return true
 	}
 
 	type group struct {

@@ -2565,6 +2565,39 @@ func (node *SourceFile) NewMetadataStub() *SourceFile {
 	}
 }
 
+// DropBodyAndBinder (goblox) releases the AST, source text, binder symbols, flow nodes, and
+// caches of a finished SourceFile that no remaining file can import, keeping only metadata
+// needed for diagnostics and BuildInfo serialization.
+func (node *SourceFile) DropBodyAndBinder() {
+	node.text = ""
+	node.Statements = nil
+	node.EndOfFileToken = nil
+	node.Symbol = nil
+	node.Locals = nil
+	node.NextContainer = nil
+	node.GlobalExports = nil
+	node.ExternalModuleIndicator = nil
+	node.CommonJSModuleIndicator = nil
+	node.imports = nil
+	node.diagnostics = nil
+	node.jsDiagnostics = nil
+	node.jsdocDiagnostics = nil
+	node.bindDiagnostics = nil
+	node.jsdocCache = nil
+	node.ecmaLineMap = nil
+	node.data = nil
+	node.identifiers = collections.Set[string]{}
+	node.ReparsedClones = nil
+	node.Pragmas = nil
+	node.CommentDirectives = nil
+	node.PatternAmbientModules = nil
+	node.tokenCache = nil
+	node.tokenFactory = nil
+	node.declarationMap = nil
+	node.nameTable = nil
+	node.positionMap = nil
+}
+
 func (node *SourceFile) Text() string {
 	return node.text
 }

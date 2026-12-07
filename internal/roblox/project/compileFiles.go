@@ -27,6 +27,7 @@ import (
 	"github.com/microsoft/typescript-go/internal/compiler"
 	"github.com/microsoft/typescript-go/internal/core"
 	tsdiagnostics "github.com/microsoft/typescript-go/internal/diagnostics"
+	"github.com/microsoft/typescript-go/internal/execute/incremental"
 	"github.com/microsoft/typescript-go/internal/json"
 	"github.com/microsoft/typescript-go/internal/printer"
 	"github.com/microsoft/typescript-go/internal/roblox/diagnostics"
@@ -204,7 +205,7 @@ func checkerWaveLimits(numFiles int) (waveFiles int, waveTypes uint32) {
 	if numFiles < 150 {
 		return 0, 0
 	}
-	waveFiles = 100
+	waveFiles = 150
 	if raw := os.Getenv("GOBLOX_CHECKER_WAVE"); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil {
 			waveFiles = n
@@ -213,13 +214,182 @@ func checkerWaveLimits(numFiles int) (waveFiles int, waveTypes uint32) {
 	if waveFiles <= 0 {
 		return 0, 0
 	}
-	waveTypes = 80000
+	waveTypes = 0
 	if raw := os.Getenv("GOBLOX_CHECKER_TYPES"); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
 			waveTypes = uint32(n)
 		}
 	}
 	return waveFiles, waveTypes
+}
+
+// astEvictor tracks remaining direct importers of each SourceFile in proxyFiles so finished files
+// that no remaining file can transitively import have their AST, text, and binder data released
+// at synchronized wave barriers during checkAndTransformFiles.
+type astEvictor struct {
+	files        []*ast.SourceFile
+	deps         [][]int
+	remImporters []int
+	done         []bool
+	evicted      []bool
+	pin          []bool
+	rank         []int
+	fileSize     []int
+	canDrop      func(*ast.SourceFile) bool
+	stopped      bool
+	evictedAny   bool
+}
+
+func hasReExportStatement(sf *ast.SourceFile) bool {
+	if sf.Statements == nil {
+		return false
+	}
+	for _, stmt := range sf.Statements.Nodes {
+		if stmt.Kind == ast.KindExportDeclaration || stmt.Kind == ast.KindExportAssignment {
+			return true
+		}
+	}
+	return false
+}
+
+func newAstEvictor(program *compiler.Program, files []*ast.SourceFile, canDrop func(*ast.SourceFile) bool) *astEvictor {
+	n := len(files)
+	e := &astEvictor{
+		files:        files,
+		deps:         make([][]int, n),
+		remImporters: make([]int, n),
+		done:         make([]bool, n),
+		evicted:      make([]bool, n),
+		pin:          make([]bool, n),
+		rank:         make([]int, n),
+		fileSize:     make([]int, n),
+		canDrop:      canDrop,
+	}
+	idxByPath := make(map[tspath.Path]int, n)
+	for i, sf := range files {
+		idxByPath[sf.Path()] = i
+		e.fileSize[i] = len(sf.Text())
+		if sf.IsDeclarationFile ||
+			incremental.AffectsGlobalScope(sf) ||
+			!ast.IsExternalOrCommonJSModule(sf) ||
+			len(sf.PatternAmbientModules) > 0 ||
+			len(sf.ModuleAugmentations) > 0 ||
+			len(sf.GlobalExports) > 0 ||
+			hasReExportStatement(sf) {
+			e.pin[i] = true
+		}
+	}
+	resolved := program.GetResolvedModules()
+	for i, sf := range files {
+		seen := map[int]bool{}
+		addDep := func(target *ast.SourceFile) {
+			if target == nil {
+				return
+			}
+			if j, ok := idxByPath[target.Path()]; ok && j != i && !seen[j] {
+				seen[j] = true
+				e.deps[i] = append(e.deps[i], j)
+				e.remImporters[j]++
+			}
+		}
+		if mods := resolved[sf.Path()]; len(mods) > 0 {
+			for _, res := range mods {
+				if res == nil || !res.IsResolved() {
+					continue
+				}
+				addDep(program.GetSourceFileForResolvedModule(res.ResolvedFileName))
+			}
+		}
+		for _, ref := range sf.ReferencedFiles {
+			if ref != nil && ref.FileName != "" {
+				resolvedPath := tspath.ResolvePath(tspath.GetDirectoryPath(sf.FileName()), ref.FileName)
+				addDep(program.GetSourceFile(resolvedPath))
+			}
+		}
+	}
+	// Compute reverse-topological rank (0 = leaf/zero importers, higher = shared base) so waves
+	// process and evict high-level files before shared bases.
+	remCopy := slices.Clone(e.remImporters)
+	curRank := 0
+	var frontier []int
+	for i := range n {
+		if remCopy[i] == 0 {
+			frontier = append(frontier, i)
+		}
+	}
+	ranked := make([]bool, n)
+	for len(frontier) > 0 {
+		var next []int
+		for _, i := range frontier {
+			if ranked[i] {
+				continue
+			}
+			ranked[i] = true
+			e.rank[i] = curRank
+			for _, d := range e.deps[i] {
+				remCopy[d]--
+				if remCopy[d] == 0 && !ranked[d] {
+					next = append(next, d)
+				}
+			}
+		}
+		curRank++
+		frontier = next
+	}
+	for i := range n {
+		if !ranked[i] {
+			e.rank[i] = curRank
+		}
+	}
+	return e
+}
+
+func (e *astEvictor) sortIndices(indices []int) {
+	slices.SortFunc(indices, func(a, b int) int {
+		if e.rank[a] != e.rank[b] {
+			return e.rank[a] - e.rank[b]
+		}
+		return e.fileSize[b] - e.fileSize[a]
+	})
+}
+
+// evictWave runs single-threaded at a wave barrier when no checkers are alive.
+func (e *astEvictor) evictWave(wave []int, results []*fileResult) {
+	if e.stopped {
+		return
+	}
+	for _, i := range wave {
+		res := results[i]
+		if res == nil || res.panic != "" || hasErrors(res.preEmitDiagnostics) || hasErrors(res.transformDiagnostics) {
+			e.stopped = true
+			return
+		}
+	}
+	var queue []int
+	for _, i := range wave {
+		e.done[i] = true
+		if e.remImporters[i] == 0 && !e.evicted[i] {
+			queue = append(queue, i)
+		}
+	}
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+		if e.evicted[curr] {
+			continue
+		}
+		e.evicted[curr] = true
+		if !e.pin[curr] && (e.canDrop == nil || e.canDrop(e.files[curr])) {
+			e.files[curr].DropBodyAndBinder()
+			e.evictedAny = true
+		}
+		for _, d := range e.deps[curr] {
+			e.remImporters[d]--
+			if e.remImporters[d] == 0 && e.done[d] && !e.evicted[d] {
+				queue = append(queue, d)
+			}
+		}
+	}
 }
 
 // checkAndTransformFiles type-checks, transforms, renders, and (when incremental) computes the builder
@@ -235,6 +405,7 @@ func checkAndTransformFiles(
 	configDiagnostics []*ast.Diagnostic,
 	globalDiagnostics []*ast.Diagnostic,
 	inc *incrementalBuild,
+	evictor *astEvictor,
 	checkTime *atomic.Int64,
 	transformTime *atomic.Int64,
 	renderTime *atomic.Int64,
@@ -322,42 +493,97 @@ func checkAndTransformFiles(
 	}
 
 	if waveFiles > 0 {
-		buckets := proxyProgram.PartitionFilesForCheckers(files)
-		var wg sync.WaitGroup
-		for _, indices := range buckets {
-			wg.Go(func() {
-				var sigWriter printer.EmitTextWriter
-				if inc != nil && inc.proxy != nil {
-					sigWriter = printer.NewTextWriter(newLine, 0)
-				}
-				var c *checker.Checker
-				var services *transform.TransformServices
-				var servicesInit bool
-				var servicesPanic string
-				var multiTransformState *transform.MultiTransformState
-				waveCount := 0
-
-				for _, i := range indices {
-					if c == nil || waveCount >= waveFiles || (waveTypes > 0 && c.TypeCount >= waveTypes) {
-						if c != nil {
-							c.DisableExpressionTypeCache()
-						}
-						c = proxyProgram.NewStandaloneChecker()
-						services = nil
-						servicesInit = false
-						servicesPanic = ""
-						multiTransformState = transform.NewMultiTransformState()
-						waveCount = 0
-					}
-					processOne(c, &services, &servicesInit, &servicesPanic, multiTransformState, sigWriter, i)
-					waveCount++
-				}
-				if c != nil {
-					c.DisableExpressionTypeCache()
-				}
-			})
+		numWorkers := len(proxyProgram.PartitionFilesForCheckers(files))
+		if numWorkers < 1 {
+			numWorkers = 1
 		}
-		wg.Wait()
+		order := make([]int, len(files))
+		for i := range files {
+			order[i] = i
+		}
+		if evictor != nil {
+			evictor.sortIndices(order)
+		}
+		globalWave := waveFiles * numWorkers
+		if evictor != nil && globalWave > 300 {
+			globalWave = 300
+		}
+		runWorker := func(indices []int) {
+			var sigWriter printer.EmitTextWriter
+			if inc != nil && inc.proxy != nil {
+				sigWriter = printer.NewTextWriter(newLine, 0)
+			}
+			var c *checker.Checker
+			var services *transform.TransformServices
+			var servicesInit bool
+			var servicesPanic string
+			var multiTransformState *transform.MultiTransformState
+			waveCount := 0
+
+			for _, i := range indices {
+				if c == nil || waveCount >= waveFiles || (waveTypes > 0 && c.TypeCount >= waveTypes) {
+					if c != nil {
+						c.DisableExpressionTypeCache()
+					}
+					c = nil
+					services = nil
+					servicesInit = false
+					servicesPanic = ""
+					multiTransformState = nil
+					c = proxyProgram.NewStandaloneChecker()
+					multiTransformState = transform.NewMultiTransformState()
+					waveCount = 0
+				}
+				processOne(c, &services, &servicesInit, &servicesPanic, multiTransformState, sigWriter, i)
+				waveCount++
+			}
+			if c != nil {
+				c.DisableExpressionTypeCache()
+			}
+		}
+		for start := 0; start < len(order); {
+			step := globalWave
+			// Keep the first wave compact so the largest leaf files evict before subsequent waves allocate larger checkers.
+			if start == 0 && evictor != nil && len(order) >= 300 && step > 100 {
+				step = 100
+			}
+			end := min(start+step, len(order))
+			wave := order[start:end]
+			start = end
+
+			if numWorkers == 1 || len(wave) <= 1 {
+				runWorker(wave)
+			} else {
+				// Greedy LPT bin packing by file size so workers finish each wave barrier together.
+				sorted := slices.Clone(wave)
+				slices.SortFunc(sorted, func(a, b int) int {
+					return len(files[b].Text()) - len(files[a].Text())
+				})
+				sub := make([][]int, numWorkers)
+				loads := make([]int, numWorkers)
+				for _, idx := range sorted {
+					best := 0
+					for w := 1; w < numWorkers; w++ {
+						if loads[w] < loads[best] {
+							best = w
+						}
+					}
+					sub[best] = append(sub[best], idx)
+					loads[best] += len(files[idx].Text()) + 256
+				}
+				var wg sync.WaitGroup
+				for _, indices := range sub {
+					if len(indices) == 0 {
+						continue
+					}
+					wg.Go(func() { runWorker(indices) })
+				}
+				wg.Wait()
+			}
+			if evictor != nil {
+				evictor.evictWave(wave, results)
+			}
+		}
 		return
 	}
 
@@ -430,8 +656,20 @@ func hasErrors(ds []*ast.Diagnostic) bool {
 func compileFiles(ctx context.Context, fs vfs.FS, program *compiler.Program, data *transform.ProjectData, pathTranslator *rojo.PathTranslator, sourceFiles []*ast.SourceFile, keepGoing bool, inc *incrementalBuild) *EmitResult {
 	result := compileFilesPrinting(ctx, fs, program, data, pathTranslator, sourceFiles, keepGoing, data.ProjectOptions.WriteTransformedFiles, inc)
 	if result.needsPrintedPositions {
+		// If the first attempt dropped ASTs from program, reload cleanly before retrying with printUnchanged=true.
+		reloaded := compiler.NewProgram(compiler.ProgramOptions{
+			Config:               program.CommandLine(),
+			Host:                 program.Host(),
+			CheckSourceFilesOnly: program.CheckSourceFilesOnly(),
+		})
+		retryFiles := make([]*ast.SourceFile, 0, len(sourceFiles))
+		for _, sf := range sourceFiles {
+			if rf := reloaded.GetSourceFile(sf.FileName()); rf != nil {
+				retryFiles = append(retryFiles, rf)
+			}
+		}
 		// a clean compile that saves no state: the next build diffs from the last good one
-		result = compileFilesPrinting(ctx, fs, program, data, pathTranslator, sourceFiles, keepGoing, true, nil)
+		result = compileFilesPrinting(ctx, fs, reloaded, data, pathTranslator, retryFiles, keepGoing, true, nil)
 	}
 	return result
 }
@@ -555,40 +793,40 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 				pluginOptions.ParseTransformed = inc.parseTransformed
 				LogService.WriteLineIfVerbose(fmt.Sprintf("incremental: transformers run on %d/%d files", len(pluginOptions.Files), len(sourceFiles)))
 			}
-			var result PluginResult
+			var pluginDiagnostics []*ast.Diagnostic
 			benchmarkIfVerbose("running transformers..", func() {
-				result = RunPlugins(ctx, program, plugins, pluginOptions)
+				transformed, pluginDiagnostics = RunPluginsCollect(ctx, program, plugins, pluginOptions)
 			})
 			plugins = nil
-			if len(result.Transformed) > 0 {
-				LogService.WriteLineIfVerbose(fmt.Sprintf("%d/%d files re-printed", len(result.Transformed), len(sourceFiles)))
+			if len(transformed) > 0 {
+				LogService.WriteLineIfVerbose(fmt.Sprintf("%d/%d files re-printed", len(transformed), len(sourceFiles)))
 			}
-			if inc != nil && len(result.Diagnostics) > 0 {
+			if inc != nil && len(pluginDiagnostics) > 0 {
 				// a plugin can report on another file than the one it was given, so only a full run reproduces them
 				inc.blocked = true
 			}
-			transform.DiagnosticService.AddDiagnostics(result.Diagnostics)
-			transformed = result.Transformed
+			transform.DiagnosticService.AddDiagnostics(pluginDiagnostics)
 			if data.ProjectOptions.WriteTransformedFiles {
-				for fileName, source := range result.Transformed {
+				for fileName, source := range transformed {
 					if err := outputFile(pathTranslator.GetOutputTransformedPath(fileName), []byte(source)); err != nil {
 						return emitResultFailure(err.Error())
 					}
 				}
 			}
-			proxyProgram = result.Program
-			if inc != nil && inc.session.Memory {
-				inc.pruneProxyFiles(proxyProgram)
-			}
-			if proxyProgram != program {
+			if len(transformed) > 0 {
 				if inc != nil {
-					// the last work of the original program's checkers: the d.ts signatures for reprinted files
-					// and their dependents; untouched non-dirty files copy theirs from the proxy program in save.
+					// Compute original program's d.ts signatures for reprinted files and their dependents
+					// BEFORE releasing program's checkers and BEFORE parsing proxyProgram's ASTs.
 					inc.computeOriginalSignatures(ctx, transformed)
 				}
-				// free what they resolved before the proxy program's checkers fill theirs (a later query, if any, creates
-				// new ones)
 				program.ReleaseCheckers()
+				if len(sourceFiles) >= 50 {
+					runtime.GC()
+				}
+				proxyProgram = BuildProxyProgram(program, transformed, pluginOptions.ParseTransformed)
+				if inc != nil && inc.session.Memory {
+					inc.pruneProxyFiles(proxyProgram)
+				}
 			}
 		}
 	}
@@ -618,13 +856,31 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 		LogService.WriteLineIfVerbose(fmt.Sprintf("incremental: compiling %d/%d files", len(proxyFiles), len(allSourceFiles)))
 		inc.session.lastCompiled = len(proxyFiles)
 	}
-	// On large non-declaration one-shot builds where plugins replaced files, drop the replaced original ASTs
-	// before checkAndTransformFiles so both programs' ASTs are not resident at peak heap. If a rare error
-	// needs original spans or replay order, reload the original program lazily.
+	// On large non-declaration one-shot builds, drop replaced original ASTs and enable reverse-topological
+	// AST eviction of finished proxy files so peak live heap stays bounded during checkAndTransformFiles.
 	droppedOriginal := false
-	if proxyProgram != program && !compilerOptions.GetEmitDeclarations() && len(proxyFiles) >= 150 && (inc == nil || !inc.session.Memory) {
+	var evictor *astEvictor
+	canEvict := !compilerOptions.GetEmitDeclarations() && len(proxyFiles) >= 150 && (inc == nil || !inc.session.Memory) && os.Getenv("GOBLOX_EVICT_ASTS") != "0"
+	if canEvict {
 		if inc != nil {
-			inc.prepareBeforeDropOriginal(program, proxyProgram, allSourceFiles)
+			inc.prepareBeforeEvict(program, proxyProgram, allSourceFiles, true)
+			inc.original.ClearFileListCache()
+		}
+		if proxyProgram != program && program.DropReplacedSourceFiles(proxyProgram) > 0 {
+			droppedOriginal = true
+			for i, sf := range allSourceFiles {
+				allSourceFiles[i] = program.GetSourceFileByPath(sf.Path())
+			}
+			for i, sf := range sourceFiles {
+				sourceFiles[i] = program.GetSourceFileByPath(sf.Path())
+			}
+		}
+		evictor = newAstEvictor(proxyProgram, proxyFiles, func(sf *ast.SourceFile) bool {
+			return inc == nil || inc.proxy == nil || !inc.proxy.NeedsSignature(sf)
+		})
+	} else if proxyProgram != program && !compilerOptions.GetEmitDeclarations() && len(proxyFiles) >= 150 && (inc == nil || !inc.session.Memory) {
+		if inc != nil {
+			inc.prepareBeforeEvict(program, proxyProgram, allSourceFiles, false)
 			inc.original.ClearFileListCache()
 		}
 		if program.DropReplacedSourceFiles(proxyProgram) > 0 {
@@ -637,12 +893,12 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 			}
 		}
 	}
-	if proxyProgram != program && len(allSourceFiles) >= 50 {
+	if droppedOriginal && len(allSourceFiles) >= 50 {
 		runtime.GC()
 	}
 	var reloadedOrigProgram *compiler.Program
 	ensureOrigProgram := func() (*compiler.Program, []*ast.SourceFile) {
-		if !droppedOriginal {
+		if !droppedOriginal && (evictor == nil || !evictor.evictedAny) {
 			return program, sourceFiles
 		}
 		if reloadedOrigProgram == nil {
@@ -675,7 +931,7 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 			proxyProgram.ReleaseCheckers()
 		}
 		benchmarkIfVerbose(fmt.Sprintf("check, transform and render %d files", len(proxyFiles)), func() {
-			checkAndTransformFiles(ctx, proxyProgram, data, configDiagnostics, globalDiagnostics, inc, &checkTime, &transformTime, &renderTime, func(c *checker.Checker, services *transform.TransformServices, mts *transform.MultiTransformState, file *ast.SourceFile) *transform.TransformState {
+			checkAndTransformFiles(ctx, proxyProgram, data, configDiagnostics, globalDiagnostics, inc, evictor, &checkTime, &transformTime, &renderTime, func(c *checker.Checker, services *transform.TransformServices, mts *transform.MultiTransformState, file *ast.SourceFile) *transform.TransformState {
 				return transform.NewTransformState(
 					proxyProgram,
 					data,

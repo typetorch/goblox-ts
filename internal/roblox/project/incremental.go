@@ -198,6 +198,17 @@ func incrementalCachePath(buildInfoPath string) string {
 	return strings.TrimSuffix(buildInfoPath, extension) + ".goblox" + extension
 }
 
+// incrementalSymbolsPath is the sibling file for symbol-level export/import metadata
+// (out/tsconfig.goblox.symbols.tsbuildinfo), kept separate so no-change builds (tryUpToDate)
+// skip reading and checksumming it.
+func incrementalSymbolsPath(cachePath string) string {
+	if cachePath == "" {
+		return ""
+	}
+	extension := nodepath.Extname(cachePath)
+	return strings.TrimSuffix(cachePath, extension) + ".symbols" + extension
+}
+
 // WaitForSave waits for the save a Background build left running.
 func (s *IncrementalSession) WaitForSave() {
 	s.saving.Wait()
@@ -209,6 +220,7 @@ func (s *IncrementalSession) Forget() {
 	s.state = nil
 	if s.cachePath != "" {
 		_ = os.Remove(s.cachePath)
+		_ = os.Remove(incrementalSymbolsPath(s.cachePath))
 	}
 }
 
@@ -541,29 +553,43 @@ func (b *incrementalBuild) unchangedOutput(fileName string, source string) bool 
 	return entry != nil && entry.OutputHash == incremental.ComputeHash(source, false)
 }
 
-// prepareBeforeDropOriginal precomputes input hashes/stats and import/macro metadata for every
-// SourceFile in program whose pointer differs from proxyProgram, before DropReplacedSourceFiles
-// frees those replaced ASTs and texts.
-func (b *incrementalBuild) prepareBeforeDropOriginal(program *compiler.Program, proxyProgram *compiler.Program, allSourceFiles []*ast.SourceFile) {
-	if program == nil || proxyProgram == nil || program == proxyProgram {
+// prepareBeforeEvict precomputes input hashes/stats and import/macro metadata before replaced
+// original ASTs are dropped or proxy ASTs are evicted during checkAndTransformFiles.
+func (b *incrementalBuild) prepareBeforeEvict(program *compiler.Program, proxyProgram *compiler.Program, allSourceFiles []*ast.SourceFile, evictAllProxy bool) {
+	if program == nil {
 		return
 	}
-	var replaced []*ast.SourceFile
-	for _, sf := range program.GetSourceFiles() {
-		if proxyProgram.GetSourceFileByPath(sf.Path()) != sf {
-			replaced = append(replaced, sf)
+	var inputFiles []*ast.SourceFile
+	var metaFiles []*ast.SourceFile
+	if evictAllProxy {
+		for _, sf := range program.GetSourceFiles() {
+			if !sf.IsDeclarationFile || (proxyProgram != nil && proxyProgram.GetSourceFileByPath(sf.Path()) != sf) {
+				inputFiles = append(inputFiles, sf)
+			}
+		}
+		metaFiles = allSourceFiles
+	} else if proxyProgram != nil && program != proxyProgram {
+		for _, sf := range program.GetSourceFiles() {
+			if proxyProgram.GetSourceFileByPath(sf.Path()) != sf {
+				inputFiles = append(inputFiles, sf)
+				metaFiles = append(metaFiles, sf)
+			}
 		}
 	}
-	if len(replaced) == 0 {
+	if len(inputFiles) == 0 && len(metaFiles) == 0 {
 		return
 	}
-	inputs := make([]upToDateInput, len(replaced))
-	metas := make([]precomputedFileMeta, len(replaced))
+	inputs := make([]upToDateInput, len(inputFiles))
+	metas := make([]precomputedFileMeta, len(metaFiles))
 	wg := core.NewWorkGroup(false)
-	for i, sf := range replaced {
+	for i, sf := range inputFiles {
 		wg.Queue(func() {
 			stat, _ := readFileStatMeta(sf.FileName())
 			inputs[i] = upToDateInput{FileName: sf.FileName(), Hash: incremental.ComputeHash(sf.Text(), false), Stat: stat}
+		})
+	}
+	for i, sf := range metaFiles {
+		wg.Queue(func() {
 			metas[i] = precomputedFileMeta{
 				imports:         extractImportUsage(program, sf),
 				needsFullSource: fileNeedsFullSource(sf),
@@ -572,10 +598,16 @@ func (b *incrementalBuild) prepareBeforeDropOriginal(program *compiler.Program, 
 		})
 	}
 	wg.RunAndWait()
-	b.precomputedInputs = make(map[string]upToDateInput, len(replaced))
-	b.precomputedMeta = make(map[string]precomputedFileMeta, len(replaced))
-	for i, sf := range replaced {
+	if b.precomputedInputs == nil {
+		b.precomputedInputs = make(map[string]upToDateInput, len(inputFiles))
+	}
+	for i, sf := range inputFiles {
 		b.precomputedInputs[sf.FileName()] = inputs[i]
+	}
+	if b.precomputedMeta == nil {
+		b.precomputedMeta = make(map[string]precomputedFileMeta, len(metaFiles))
+	}
+	for i, sf := range metaFiles {
 		b.precomputedMeta[sf.FileName()] = metas[i]
 	}
 }
@@ -756,6 +788,7 @@ func (b *incrementalBuild) save(ctx context.Context, program *compiler.Program, 
 			// the next build compiles everything, as without a cache
 			LogService.WriteLineIfVerbose("incremental: could not write the cache: " + err.Error())
 			_ = os.Remove(b.cachePath)
+			_ = os.Remove(incrementalSymbolsPath(b.cachePath))
 		}
 	}
 
@@ -950,7 +983,7 @@ func writeIncrementalCache(path string, blobDir string, session *IncrementalSess
 			files[fileName] = entry
 		}
 	}
-	cache := incrementalCache{Key: state.key, Files: files, Symbols: state.symbols, RojoFingerprint: state.rojoFingerprint, RojoWarnings: state.rojoWarnings, UpToDate: upToDate}
+	cache := incrementalCache{Key: state.key, Files: files, RojoFingerprint: state.rojoFingerprint, RojoWarnings: state.rojoWarnings, UpToDate: upToDate}
 	buildInfoPath := strings.TrimSuffix(path, ".goblox"+nodepath.Extname(path)) + nodepath.Extname(path)
 	var err error
 	if original != nil {
@@ -965,7 +998,43 @@ func writeIncrementalCache(path string, blobDir string, session *IncrementalSess
 	if err != nil {
 		return err
 	}
+	if err := writeIncrementalSymbols(path, state.key, state.symbols); err != nil {
+		return err
+	}
 	return writeIncrementalCacheBody(path, body)
+}
+
+type incrementalSymbolsFile struct {
+	Key     string                     `json:"key"`
+	Symbols map[string]*fileSymbolInfo `json:"symbols"`
+}
+
+func writeIncrementalSymbols(cachePath string, key string, symbols map[string]*fileSymbolInfo) error {
+	symPath := incrementalSymbolsPath(cachePath)
+	if symPath == "" {
+		return nil
+	}
+	body, err := json.Marshal(&incrementalSymbolsFile{Key: key, Symbols: symbols}, json.Deterministic(true))
+	if err != nil {
+		return err
+	}
+	return writeIncrementalCacheBody(symPath, body)
+}
+
+func readIncrementalSymbols(cachePath string, key string) map[string]*fileSymbolInfo {
+	symPath := incrementalSymbolsPath(cachePath)
+	if symPath == "" {
+		return nil
+	}
+	body, err := readIncrementalCacheBody(symPath)
+	if err != nil {
+		return nil
+	}
+	var sf incrementalSymbolsFile
+	if json.Unmarshal(body, &sf) != nil || sf.Key != key {
+		return nil
+	}
+	return sf.Symbols
 }
 
 // writeIncrementalCacheBody writes the cache file with body, through a temporary file.
@@ -1141,7 +1210,11 @@ func parseIncrementalCache(path string, key string, loaded *loadedConfig, progra
 	if cache.Key != key {
 		return nil, errors.New("the options, the project files or goblox changed")
 	}
-	state := &incrementalState{key: cache.Key, files: cache.Files, symbols: cache.Symbols, rojoFingerprint: cache.RojoFingerprint, rojoWarnings: cache.RojoWarnings}
+	symbols := cache.Symbols
+	if len(symbols) == 0 {
+		symbols = readIncrementalSymbols(path, key)
+	}
+	state := &incrementalState{key: cache.Key, files: cache.Files, symbols: symbols, rojoFingerprint: cache.RojoFingerprint, rojoWarnings: cache.RojoWarnings}
 	if state.files == nil {
 		return nil, errors.New("the cache is corrupt")
 	}

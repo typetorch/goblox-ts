@@ -160,11 +160,7 @@ func (p *Program) ComputeMissingSignatures(ctx context.Context) {
 }
 
 func (p *Program) computeMissingSignaturesFiltered(ctx context.Context, allow func(*ast.SourceFile) bool) {
-	type group struct {
-		files []*ast.SourceFile
-	}
-	var groups []*group
-	byChecker := map[*checker.Checker]*group{}
+	var todo []*ast.SourceFile
 	for _, file := range p.program.GetSourceFiles() {
 		if allow != nil && !allow(file) {
 			continue
@@ -172,43 +168,60 @@ func (p *Program) computeMissingSignaturesFiltered(ctx context.Context, allow fu
 		if !p.NeedsSignature(file) {
 			continue
 		}
-		c, done := p.program.GetTypeCheckerForFile(ctx, file)
-		done()
-		g := byChecker[c]
-		if g == nil {
-			g = &group{}
-			byChecker[c] = g
-			groups = append(groups, g)
-		}
-		g.files = append(g.files, file)
+		todo = append(todo, file)
 	}
-	if len(groups) == 0 {
+	if len(todo) == 0 {
 		return
 	}
 	newLine := p.program.Options().NewLine.GetNewLineCharacter()
-	runGroup := func(g *group) {
-		c, done := p.program.GetTypeCheckerForFileExclusive(ctx, g.files[0])
+	buckets := p.program.PartitionFilesForCheckers(todo)
+	runBucket := func(indices []int) {
+		writer := printer.NewTextWriter(newLine, 0)
+		if len(todo) >= 150 {
+			const waveSize = 150
+			var c *checker.Checker
+			waveCount := 0
+			for _, idx := range indices {
+				if c == nil || waveCount >= waveSize {
+					if c != nil {
+						c.DisableExpressionTypeCache()
+					}
+					c = nil
+					c = p.program.NewStandaloneChecker()
+					waveCount = 0
+				}
+				c.ClearExpressionTypeCache()
+				c.EnableExpressionTypeCache()
+				p.ComputeSignatureWithChecker(c, todo[idx], writer)
+				c.PruneFileTransientCaches()
+				waveCount++
+			}
+			if c != nil {
+				c.DisableExpressionTypeCache()
+			}
+			return
+		}
+		c, done := p.program.GetTypeCheckerForFileExclusive(ctx, todo[indices[0]])
 		defer done()
 		c.EnableExpressionTypeCache()
 		defer c.DisableExpressionTypeCache()
-		writer := printer.NewTextWriter(newLine, 0)
-		for _, file := range g.files {
+		for _, idx := range indices {
 			c.ClearExpressionTypeCache()
 			c.EnableExpressionTypeCache()
-			p.ComputeSignatureWithChecker(c, file, writer)
+			p.ComputeSignatureWithChecker(c, todo[idx], writer)
+			c.PruneFileTransientCaches()
 		}
 		c.ClearExpressionTypeCache()
-		c.PruneFileTransientCaches()
 	}
-	if p.program.SingleThreaded() || len(groups) == 1 {
-		for _, g := range groups {
-			runGroup(g)
+	if p.program.SingleThreaded() || len(buckets) == 1 {
+		for _, b := range buckets {
+			runBucket(b)
 		}
 		return
 	}
 	var wg sync.WaitGroup
-	for _, g := range groups {
-		wg.Go(func() { runGroup(g) })
+	for _, b := range buckets {
+		wg.Go(func() { runBucket(b) })
 	}
 	wg.Wait()
 }
