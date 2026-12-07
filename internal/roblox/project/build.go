@@ -663,7 +663,7 @@ func build(ctx context.Context, fs vfs.FS, cwd string, tsConfigPath string, opts
 		LogService.Write("parse tsconfig and project data")
 		benchmarkEnd(setupStart)
 	}
-	if result, ok, upToDateErr := tryUpToDate(fs, loaded, data, configPaths, opts); ok {
+	if result, ok, upToDateErr := tryUpToDate(ctx, fs, loaded, data, configPaths, opts); ok {
 		return result, upToDateErr
 	}
 	var program *compiler.Program

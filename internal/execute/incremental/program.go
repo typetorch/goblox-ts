@@ -35,6 +35,9 @@ type Program struct {
 
 	// signatureSalt is goblox's SetSignatureSalt
 	signatureSalt func(file *ast.SourceFile) string
+	// onDtsEmit and dependentFilter are goblox's hooks for symbol-level incremental tracking
+	onDtsEmit       func(file *ast.SourceFile, dtsText string, hasDiag bool)
+	dependentFilter func(changedPath tspath.Path, dependentPath tspath.Path) bool
 
 	// Testing data
 	testingData *TestingData

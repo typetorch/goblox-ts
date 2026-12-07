@@ -25,6 +25,23 @@ func (p *Program) SetSignatureSalt(salt func(file *ast.SourceFile) string) {
 	p.signatureSalt = salt
 }
 
+// SetOnDtsEmit registers a callback invoked with the emitted builder-signature .d.ts text whenever
+// a file's signature is computed (used by goblox for symbol-level export signatures and .d.ts stubs).
+func (p *Program) SetOnDtsEmit(fn func(file *ast.SourceFile, dtsText string, hasDiag bool)) {
+	p.onDtsEmit = fn
+}
+
+// SetDependentFilter registers a predicate that decides whether dependentPath can observe a shape
+// change of changedPath. Returning false skips invalidating dependentPath.
+func (p *Program) SetDependentFilter(fn func(changedPath tspath.Path, dependentPath tspath.Path) bool) {
+	p.dependentFilter = fn
+}
+
+// AffectsGlobalScope reports whether file declares globals or ambient module augmentations.
+func AffectsGlobalScope(file *ast.SourceFile) bool {
+	return fileAffectsGlobalScope(file)
+}
+
 // CollectAffectedFiles compares the d.ts signatures of the changed files and forgets the clean state of
 // every file a change can reach. Afterwards IsClean is false for the files that need processing.
 func (p *Program) CollectAffectedFiles(ctx context.Context) {
@@ -62,6 +79,9 @@ func (p *Program) computeDtsSignatureWithChecker(c *checker.Checker, file *ast.S
 			panic("File extension for signature expected to be dts, got : " + fileName)
 		}
 		signature = p.snapshot.computeSignatureWithDiagnostics(file, text, data)
+		if p.onDtsEmit != nil {
+			p.onDtsEmit(file, text, data != nil && len(data.Diagnostics) > 0)
+		}
 		return nil
 	})
 	if p.signatureSalt != nil && signature != "" {
@@ -102,18 +122,53 @@ func (p *Program) ComputeSignatureWithChecker(c *checker.Checker, file *ast.Sour
 	}
 }
 
+// ComputeMissingSignaturesInClosure computes missing d.ts signatures only for files in the
+// transitive importer closure of dirtyRoots (e.g. reprinted files and their dependents). Files
+// outside the closure are untouched across original/proxy and can copy their signature from proxy.
+func (p *Program) ComputeMissingSignaturesInClosure(ctx context.Context, dirtyRoots map[tspath.Path]bool) {
+	if len(dirtyRoots) == 0 {
+		return
+	}
+	closure := make(map[tspath.Path]bool, len(dirtyRoots)*2)
+	queue := make([]tspath.Path, 0, len(dirtyRoots))
+	for path := range dirtyRoots {
+		closure[path] = true
+		queue = append(queue, path)
+	}
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+		for ref := range p.snapshot.referencedMap.getReferencedBy(curr) {
+			if !closure[ref] {
+				closure[ref] = true
+				queue = append(queue, ref)
+			}
+		}
+	}
+	p.computeMissingSignaturesFiltered(ctx, func(file *ast.SourceFile) bool {
+		return closure[file.Path()]
+	})
+}
+
 // ComputeMissingSignatures computes the d.ts signature of every file that has dependents and still uses its
 // version as its signature. Without it the first edit of a file looks like a change of its shape, because a
 // new signature never equals a version. Dependents of nothing don't need one: no file is invalidated by them.
 // Files are grouped by their assigned checker so each goroutine holds one checker exclusively with a reused
 // writer and per-file expressionTypeCache.
 func (p *Program) ComputeMissingSignatures(ctx context.Context) {
+	p.computeMissingSignaturesFiltered(ctx, nil)
+}
+
+func (p *Program) computeMissingSignaturesFiltered(ctx context.Context, allow func(*ast.SourceFile) bool) {
 	type group struct {
 		files []*ast.SourceFile
 	}
 	var groups []*group
 	byChecker := map[*checker.Checker]*group{}
 	for _, file := range p.program.GetSourceFiles() {
+		if allow != nil && !allow(file) {
+			continue
+		}
 		if !p.NeedsSignature(file) {
 			continue
 		}
@@ -156,6 +211,77 @@ func (p *Program) ComputeMissingSignatures(ctx context.Context) {
 		wg.Go(func() { runGroup(g) })
 	}
 	wg.Wait()
+}
+
+// ComputeSingleDtsSignature computes the salted builder .d.ts signature and raw .d.ts text of one
+// file using an already-acquired checker, without requiring a full incremental.Program.
+func ComputeSingleDtsSignature(program *compiler.Program, c *checker.Checker, file *ast.SourceFile, writer printer.EmitTextWriter, salt func(*ast.SourceFile) string) (signature string, dtsText string, hasDiag bool) {
+	if file.IsDeclarationFile || tspath.FileExtensionIs(file.FileName(), tspath.ExtensionJson) {
+		return "", "", false
+	}
+	snap := &snapshot{options: program.Options()}
+	program.EmitBuilderSignatureWithChecker(c, file, writer, func(fileName string, text string, data *compiler.WriteFileData) error {
+		if !tspath.IsDeclarationFileName(fileName) {
+			panic("File extension for signature expected to be dts, got : " + fileName)
+		}
+		dtsText = text
+		hasDiag = data != nil && len(data.Diagnostics) > 0
+		signature = snap.computeSignatureWithDiagnostics(file, text, data)
+		return nil
+	})
+	if salt != nil && signature != "" {
+		if s := salt(file); s != "" {
+			signature = snap.computeHash(signature + "\x00" + s)
+		}
+	}
+	return signature, dtsText, hasDiag
+}
+
+// FilePatch describes the updated version and signature of one file in a serialized BuildInfo.
+type FilePatch struct {
+	Version   string
+	Signature string
+}
+
+// PatchBuildInfo updates the version and signature of the files in updates (keyed by canonical tspath.Path)
+// inside a marshaled BuildInfo JSON blob without reconstructing the full program snapshot.
+func PatchBuildInfo(raw []byte, buildInfoFileName string, cwd string, useCaseSensitive bool, updates map[tspath.Path]FilePatch) ([]byte, error) {
+	var b BuildInfo
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return nil, err
+	}
+	if !b.IsValidVersion() || !b.IsIncremental() {
+		return nil, fmt.Errorf("unusable buildInfo version %q", b.Version)
+	}
+	baseDir := tspath.GetDirectoryPath(buildInfoFileName)
+	patched := 0
+	for i, relName := range b.FileNames {
+		if i >= len(b.FileInfos) {
+			break
+		}
+		abs := tspath.GetNormalizedAbsolutePath(relName, baseDir)
+		path := tspath.ToPath(abs, cwd, useCaseSensitive)
+		patch, ok := updates[path]
+		if !ok {
+			continue
+		}
+		info := b.FileInfos[i].GetFileInfo()
+		if info == nil {
+			info = &FileInfo{impliedNodeFormat: core.ResolutionModeCommonJS}
+		}
+		info.version = patch.Version
+		if patch.Signature != "" {
+			info.signature = patch.Signature
+		} else {
+			info.signature = patch.Version
+		}
+		b.FileInfos[i] = newBuildInfoFileInfo(info)
+		patched++
+	}
+	if patched != len(updates) {
+		return nil, fmt.Errorf("buildInfo patch mismatch: patched %d of %d", patched, len(updates))
+	}
+	return json.Marshal(&b)
 }
 
 // CopyIdenticalSignatures copies already-computed signatures from other into p for every file whose

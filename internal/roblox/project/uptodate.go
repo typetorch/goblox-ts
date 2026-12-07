@@ -9,6 +9,7 @@ package project
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/hex"
 	"io"
 	"os"
@@ -200,7 +201,7 @@ func listTypeRoots(options *core.CompilerOptions, cwd string) []typeRootListing 
 // program from what the last good build saved: the same key, root files, type root folders, program files and
 // outputs. Then it reports and writes what the no-change build with the program would. ok is false when it can't
 // tell, and then it did nothing: the build goes on as without it.
-func tryUpToDate(fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData, configPaths map[string]bool, opts BuildOptions) (result *EmitResult, ok bool, err error) {
+func tryUpToDate(ctx context.Context, fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData, configPaths map[string]bool, opts BuildOptions) (result *EmitResult, ok bool, err error) {
 	session := opts.Incremental
 	compilerOptions := loaded.config.CompilerOptions()
 	// a watch session has a program to compare with, and its own state
@@ -257,8 +258,15 @@ func tryUpToDate(fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData, c
 	}) {
 		return nil, false, nil
 	}
-	if !sameInputs(fs, saved.Inputs) || !slices.Equal(saved.PackageFiles, packageFiles(saved.Inputs)) || !upToDateOutputs(saved, cache.Files, pathTranslator, compilerOptions) {
+	changedInputs, missingInput := diffInputs(fs, saved.Inputs)
+	if missingInput || len(changedInputs) > 16 {
 		return nil, false, nil
+	}
+	if !slices.Equal(saved.PackageFiles, packageFiles(saved.Inputs)) || !upToDateOutputs(saved, cache.Files, pathTranslator, compilerOptions) {
+		return nil, false, nil
+	}
+	if len(changedInputs) > 0 {
+		return tryIncrementalMiniBuild(ctx, fs, loaded, data, opts, pathTranslator, outputs, cachePath, body, entries, changedInputs)
 	}
 
 	// compileFilesPrinting's no-change build, then the end of build
@@ -315,31 +323,48 @@ func hashOSFile(path string) (string, bool) {
 	return hex.EncodeToString(sum[:]), true
 }
 
-// sameInputs reports whether every input still has the text it had, read as the program reads it.
-func sameInputs(fs vfs.FS, inputs []upToDateInput) bool {
-	same := make([]bool, len(inputs))
+// diffInputs returns the input files whose text hash changed and whether any input could not be read.
+func diffInputs(fs vfs.FS, inputs []upToDateInput) (changed []string, missing bool) {
+	// 0 = unchanged, 1 = changed, 2 = missing/unreadable
+	status := make([]uint8, len(inputs))
 	nowNano := time.Now().UnixNano()
-	// Only use OS stat/open fast-paths when the VFS is backed by the real OS filesystem.
 	useOS := isRealOSFS(fs)
 	wg := core.NewWorkGroup(false)
 	for i, input := range inputs {
 		wg.Queue(func() {
-			if useOS && !strings.HasSuffix(input.FileName, compilerTypesIterableFile) {
+			if useOS {
 				if input.Stat.matchesUnracy(input.FileName, nowNano) {
-					same[i] = true
 					return
 				}
-				if h, ok := hashOSFile(input.FileName); ok {
-					same[i] = h == input.Hash
-					return
+				if !isCompatRewrittenPath(input.FileName) {
+					if h, ok := hashOSFile(input.FileName); ok {
+						if h != input.Hash {
+							status[i] = 1
+						}
+						return
+					}
 				}
 			}
 			text, ok := fs.ReadFile(input.FileName)
-			same[i] = ok && incremental.ComputeHash(text, false) == input.Hash
+			if !ok {
+				status[i] = 2
+				return
+			}
+			if incremental.ComputeHash(text, false) != input.Hash {
+				status[i] = 1
+			}
 		})
 	}
 	wg.RunAndWait()
-	return !slices.Contains(same, false)
+	for i, st := range status {
+		if st == 2 {
+			return nil, true
+		}
+		if st == 1 {
+			changed = append(changed, inputs[i].FileName)
+		}
+	}
+	return changed, false
 }
 
 // upToDateOutputs is staleOutputs without the program: whether every compiled file's outputs are what the last

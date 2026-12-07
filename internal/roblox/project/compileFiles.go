@@ -510,8 +510,9 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 			}
 			if proxyProgram != program {
 				if inc != nil {
-					// the last work of the original program's checkers: the d.ts signatures the next build compares with
-					inc.computeOriginalSignatures(ctx)
+					// the last work of the original program's checkers: the d.ts signatures for reprinted files
+					// and their dependents; untouched non-dirty files copy theirs from the proxy program in save.
+					inc.computeOriginalSignatures(ctx, transformed)
 				}
 				// free what they resolved before the proxy program's checkers fill theirs (a later query, if any, creates
 				// new ones)

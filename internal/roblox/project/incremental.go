@@ -97,6 +97,7 @@ type incrementalState struct {
 	proxy    *incremental.Program
 	// files has an entry for every compiled file, by file name
 	files           map[string]*incrementalFile
+	symbols         map[string]*fileSymbolInfo
 	rojoFingerprint string
 	rojoWarnings    []string
 	// rojoConfigFiles are the Rojo project files of the build (watch mode only: not in the cache file)
@@ -145,6 +146,14 @@ type incrementalBuild struct {
 	rojoFingerprint string
 	rojoWarnings    []string
 	rojoConfigFiles []string
+
+	// symbol-level export signatures and .d.ts stubs collected during this build
+	symMu           sync.Mutex
+	newOrigExports  map[string]*fileExportSig
+	newProxyExports map[string]*fileExportSig
+	newOrigDts      map[string]string
+	newProxyDts     map[string]string
+	dirtyOrigPaths  map[tspath.Path]bool
 }
 
 // incrementalEligible is false for what the state can't describe. KeepGoing writes the good files of a
@@ -305,9 +314,58 @@ func (b *incrementalBuild) checkRojo(rojoResolver *rojo.RojoResolver, pkgRojoRes
 	}
 }
 
-func (b *incrementalBuild) newProgram(ctx context.Context, program *compiler.Program, old *incremental.Program) *incremental.Program {
+func (b *incrementalBuild) newProgram(ctx context.Context, program *compiler.Program, old *incremental.Program, isProxy bool) *incremental.Program {
 	state := incremental.NewProgram(program, old, nil, nil, false)
 	state.SetSignatureSalt(decoratorText)
+	state.SetOnDtsEmit(func(file *ast.SourceFile, dtsText string, hasDiag bool) {
+		sig := computeExportSig(file.FileName(), dtsText, hasDiag, decoratorText(file))
+		b.symMu.Lock()
+		if isProxy {
+			if b.newProxyExports == nil {
+				b.newProxyExports = map[string]*fileExportSig{}
+				b.newProxyDts = map[string]string{}
+			}
+			b.newProxyExports[file.FileName()] = sig
+			if !hasDiag && dtsText != "" {
+				b.newProxyDts[file.FileName()] = dtsText
+			}
+		} else {
+			if b.newOrigExports == nil {
+				b.newOrigExports = map[string]*fileExportSig{}
+				b.newOrigDts = map[string]string{}
+			}
+			b.newOrigExports[file.FileName()] = sig
+			if !hasDiag && dtsText != "" {
+				b.newOrigDts[file.FileName()] = dtsText
+			}
+		}
+		b.symMu.Unlock()
+	})
+	if b.old != nil && len(b.old.symbols) > 0 {
+		state.SetDependentFilter(func(changedPath tspath.Path, dependentPath tspath.Path) bool {
+			changedFile := program.GetSourceFileByPath(changedPath)
+			depFile := program.GetSourceFileByPath(dependentPath)
+			if changedFile == nil || depFile == nil {
+				return true
+			}
+			oldChanged := b.old.symbols[changedFile.FileName()]
+			oldDep := b.old.symbols[depFile.FileName()]
+			if oldChanged == nil || oldDep == nil {
+				return true
+			}
+			var oldSig, newSig *fileExportSig
+			b.symMu.Lock()
+			if isProxy {
+				oldSig = oldChanged.ProxyExports
+				newSig = b.newProxyExports[changedFile.FileName()]
+			} else {
+				oldSig = oldChanged.OrigExports
+				newSig = b.newOrigExports[changedFile.FileName()]
+			}
+			b.symMu.Unlock()
+			return isDependentAffectedByExportDiff(oldSig, newSig, oldDep.Imports[changedFile.FileName()])
+		})
+	}
 	state.CollectAffectedFiles(ctx)
 	return state
 }
@@ -318,7 +376,7 @@ func (b *incrementalBuild) pluginWork(ctx context.Context, program *compiler.Pro
 	if b.old != nil {
 		old = b.old.original
 	}
-	b.original = b.newProgram(ctx, program, old)
+	b.original = b.newProgram(ctx, program, old, false)
 	printedTexts := b.loadPrintedTexts(sourceFiles)
 	files := make([]*ast.SourceFile, 0, len(sourceFiles))
 	reused := map[string]string{}
@@ -420,7 +478,7 @@ func (b *incrementalBuild) filesToProcess(ctx context.Context, proxyProgram *com
 	if b.old != nil {
 		old = b.old.proxy
 	}
-	b.proxy = b.newProgram(ctx, proxyProgram, old)
+	b.proxy = b.newProgram(ctx, proxyProgram, old, true)
 	if b.old == nil || len(configDiagnostics) > 0 {
 		b.blocked = b.blocked || len(configDiagnostics) > 0
 		return sourceFiles, proxyFiles
@@ -536,33 +594,87 @@ func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program
 
 	if b.session.Background {
 		ctx = context.WithoutCancel(ctx)
-		b.session.saving.Go(func() { b.save(ctx, proxyProgram, state) })
+		b.session.saving.Go(func() { b.save(ctx, program, proxyProgram, sourceFiles, isProcessed, state) })
 	} else {
-		b.save(ctx, proxyProgram, state)
+		b.save(ctx, program, proxyProgram, sourceFiles, isProcessed, state)
 	}
 }
 
-// computeOriginalSignatures computes the original program's d.ts signatures once the plugins are done with its
-// checkers, so that the checkers can be released before the proxy program is checked.
-func (b *incrementalBuild) computeOriginalSignatures(ctx context.Context) {
-	if b.original != nil {
-		b.original.ComputeMissingSignatures(ctx)
+// computeOriginalSignatures computes the original program's d.ts signatures for reprinted files and their
+// dependents once the plugins are done with its checkers, so the checkers can be released before the proxy
+// program is checked. Untouched non-dirty files copy their identical signature from the proxy program in save.
+func (b *incrementalBuild) computeOriginalSignatures(ctx context.Context, transformed map[string]string) {
+	if b.original == nil {
+		return
 	}
+	if len(transformed) == 0 {
+		return
+	}
+	dirtyRoots := make(map[tspath.Path]bool, len(transformed))
+	for fileName := range transformed {
+		if sf := b.program.GetSourceFile(fileName); sf != nil {
+			dirtyRoots[sf.Path()] = true
+		}
+	}
+	b.dirtyOrigPaths = dirtyRoots
+	b.original.ComputeMissingSignaturesInClosure(ctx, dirtyRoots)
 }
 
 // save computes the d.ts signatures the next build compares with, writes the cache and keeps the state.
-func (b *incrementalBuild) save(ctx context.Context, proxyProgram *compiler.Program, state *incrementalState) {
-	var wg sync.WaitGroup
-	if b.original != nil && b.original.GetProgram() != proxyProgram {
-		wg.Go(func() {
-			b.original.ComputeMissingSignatures(ctx)
-		})
-	}
+func (b *incrementalBuild) save(ctx context.Context, program *compiler.Program, proxyProgram *compiler.Program, sourceFiles []*ast.SourceFile, isProcessed map[*ast.SourceFile]bool, state *incrementalState) {
 	b.proxy.ComputeMissingSignatures(ctx)
-	wg.Wait()
+	if b.original != nil && b.original.GetProgram() != proxyProgram {
+		b.original.CopyIdenticalSignatures(b.proxy)
+		b.original.ComputeMissingSignatures(ctx)
+	}
+
+	// Assemble symbol-level metadata and collect newly emitted .d.ts stub blobs.
+	symbols := make(map[string]*fileSymbolInfo, len(sourceFiles))
+	dtsBlobs := map[string]string{}
+	b.symMu.Lock()
+	for _, origFile := range sourceFiles {
+		fileName := origFile.FileName()
+		var sym fileSymbolInfo
+		if b.old != nil && b.old.symbols != nil && b.old.symbols[fileName] != nil {
+			sym = *b.old.symbols[fileName]
+		}
+		proxyFile := proxyProgram.GetSourceFile(fileName)
+		if isProcessed[proxyFile] || sym.Imports == nil && len(origFile.Imports()) > 0 || (b.old == nil || b.old.symbols == nil || b.old.symbols[fileName] == nil) {
+			sym.Imports = extractImportUsage(program, origFile)
+			sym.NeedsFullSource = fileNeedsFullSource(origFile)
+			sym.AffectsGlobal = incremental.AffectsGlobalScope(origFile)
+		}
+		if exp, ok := b.newProxyExports[fileName]; ok {
+			sym.ProxyExports = exp
+		}
+		if dts, ok := b.newProxyDts[fileName]; ok {
+			h := incremental.ComputeHash(dts, false)
+			sym.ProxyDtsHash = h
+			dtsBlobs[h] = dts
+		}
+		if exp, ok := b.newOrigExports[fileName]; ok {
+			sym.OrigExports = exp
+		} else if b.original != nil && proxyFile == origFile && sym.ProxyExports != nil && (b.dirtyOrigPaths == nil || !b.dirtyOrigPaths[origFile.Path()]) {
+			if sym.OrigExports == nil || b.newProxyExports[fileName] != nil {
+				sym.OrigExports = sym.ProxyExports
+			}
+		}
+		if dts, ok := b.newOrigDts[fileName]; ok {
+			h := incremental.ComputeHash(dts, false)
+			sym.OrigDtsHash = h
+			dtsBlobs[h] = dts
+		} else if b.original != nil && proxyFile == origFile && sym.ProxyDtsHash != "" && (b.dirtyOrigPaths == nil || !b.dirtyOrigPaths[origFile.Path()]) {
+			if sym.OrigDtsHash == "" || b.newProxyDts[fileName] != "" {
+				sym.OrigDtsHash = sym.ProxyDtsHash
+			}
+		}
+		symbols[fileName] = &sym
+	}
+	b.symMu.Unlock()
+	state.symbols = symbols
 
 	if b.cachePath != "" {
-		if err := writeIncrementalCache(b.cachePath, b.blobDir, b.session, state, b.original, b.proxy, b.upToDateState(state)); err != nil {
+		if err := writeIncrementalCache(b.cachePath, b.blobDir, b.session, state, b.original, b.proxy, b.upToDateState(state), dtsBlobs); err != nil {
 			// the next build compiles everything, as without a cache
 			LogService.WriteLineIfVerbose("incremental: could not write the cache: " + err.Error())
 			_ = os.Remove(b.cachePath)
@@ -699,6 +811,7 @@ type incrementalCache struct {
 	Original        json.Value                  `json:"original,omitzero"`
 	Proxy           json.Value                  `json:"proxy"`
 	Files           map[string]*incrementalFile `json:"files"`
+	Symbols         map[string]*fileSymbolInfo  `json:"symbols,omitzero"`
 	RojoFingerprint string                      `json:"rojoFingerprint"`
 	RojoWarnings    []string                    `json:"rojoWarnings,omitzero"`
 	// UpToDate is what the next one-shot build needs to tell, without a program, that nothing changed
@@ -715,10 +828,10 @@ func incrementalBlobDir(data *transform.ProjectData, cachePath string) string {
 	return nodepath.Join(data.NodeModulesPath, ".cache", "goblox", hex.EncodeToString(sum[:8]))
 }
 
-func writeIncrementalCache(path string, blobDir string, session *IncrementalSession, state *incrementalState, original *incremental.Program, proxy *incremental.Program, upToDate *upToDateState) error {
+func writeIncrementalCache(path string, blobDir string, session *IncrementalSession, state *incrementalState, original *incremental.Program, proxy *incremental.Program, upToDate *upToDateState, dtsBlobs map[string]string) error {
 	var files map[string]*incrementalFile
 	if blobDir != "" {
-		if err := writePrintedBlobs(blobDir, session, state); err != nil {
+		if err := writePrintedBlobs(blobDir, session, state, dtsBlobs); err != nil {
 			return err
 		}
 		// the texts stay in the blobs
@@ -747,7 +860,7 @@ func writeIncrementalCache(path string, blobDir string, session *IncrementalSess
 			files[fileName] = entry
 		}
 	}
-	cache := incrementalCache{Key: state.key, Files: files, RojoFingerprint: state.rojoFingerprint, RojoWarnings: state.rojoWarnings, UpToDate: upToDate}
+	cache := incrementalCache{Key: state.key, Files: files, Symbols: state.symbols, RojoFingerprint: state.rojoFingerprint, RojoWarnings: state.rojoWarnings, UpToDate: upToDate}
 	buildInfoPath := strings.TrimSuffix(path, ".goblox"+nodepath.Extname(path)) + nodepath.Extname(path)
 	var err error
 	if original != nil {
@@ -785,24 +898,18 @@ func writeIncrementalCacheBody(path string, body []byte) error {
 	return nil
 }
 
-// writePrintedBlobs writes the printed texts of state to blobDir, one file per text named by its hash, unless the
-// session knows the blob is there, then deletes the blobs no entry refers to once they outnumber the live ones.
-func writePrintedBlobs(blobDir string, session *IncrementalSession, state *incrementalState) error {
-	live := make(map[string]bool, len(state.files))
+// writePrintedBlobs writes the printed texts and .d.ts stub blobs of state to blobDir, one file per text
+// named by its hash, unless the session knows the blob is there, then deletes unreferenced blobs once they
+// outnumber the live ones 2:1.
+func writePrintedBlobs(blobDir string, session *IncrementalSession, state *incrementalState, dtsBlobs map[string]string) error {
+	live := make(map[string]bool, len(state.files)*2)
 	var errs []error
 	var mu sync.Mutex
 	wg := core.NewWorkGroup(false)
-	for _, entry := range state.files {
-		if entry.PrintedHash == "" || live[entry.PrintedHash] {
-			continue
-		}
-		live[entry.PrintedHash] = true
-		if !entry.printedLoaded {
-			continue
-		}
-		blob := nodepath.Join(blobDir, entry.PrintedHash)
+	queueWrite := func(name string, text string) {
+		blob := nodepath.Join(blobDir, name)
 		if session.knownBlob(blob) {
-			continue
+			return
 		}
 		wg.Queue(func() {
 			if _, err := os.Stat(blob); err == nil {
@@ -810,7 +917,7 @@ func writePrintedBlobs(blobDir string, session *IncrementalSession, state *incre
 				return
 			}
 			temporary := fmt.Sprintf("%s.%d.tmp", blob, time.Now().UnixNano())
-			err := outputFile(temporary, []byte(entry.Printed))
+			err := outputFile(temporary, []byte(text))
 			if err == nil {
 				if err = os.Rename(temporary, blob); err != nil {
 					_ = os.Remove(temporary)
@@ -824,6 +931,39 @@ func writePrintedBlobs(blobDir string, session *IncrementalSession, state *incre
 				mu.Unlock()
 			}
 		})
+	}
+	for _, entry := range state.files {
+		if entry.PrintedHash == "" || live[entry.PrintedHash] {
+			continue
+		}
+		live[entry.PrintedHash] = true
+		if !entry.printedLoaded {
+			continue
+		}
+		queueWrite(entry.PrintedHash, entry.Printed)
+	}
+	for _, sym := range state.symbols {
+		if sym == nil {
+			continue
+		}
+		if sym.OrigDtsHash != "" {
+			k := dtsBlobKey(sym.OrigDtsHash)
+			if !live[k] {
+				live[k] = true
+				if text, ok := dtsBlobs[sym.OrigDtsHash]; ok {
+					queueWrite(k, text)
+				}
+			}
+		}
+		if sym.ProxyDtsHash != "" {
+			k := dtsBlobKey(sym.ProxyDtsHash)
+			if !live[k] {
+				live[k] = true
+				if text, ok := dtsBlobs[sym.ProxyDtsHash]; ok {
+					queueWrite(k, text)
+				}
+			}
+		}
 	}
 	wg.RunAndWait()
 	if len(errs) > 0 {
@@ -891,7 +1031,7 @@ func parseIncrementalCache(path string, key string, loaded *loadedConfig, progra
 	if cache.Key != key {
 		return nil, errors.New("the options, the project files or goblox changed")
 	}
-	state := &incrementalState{key: cache.Key, files: cache.Files, rojoFingerprint: cache.RojoFingerprint, rojoWarnings: cache.RojoWarnings}
+	state := &incrementalState{key: cache.Key, files: cache.Files, symbols: cache.Symbols, rojoFingerprint: cache.RojoFingerprint, rojoWarnings: cache.RojoWarnings}
 	if state.files == nil {
 		return nil, errors.New("the cache is corrupt")
 	}
