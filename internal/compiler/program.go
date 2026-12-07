@@ -69,7 +69,11 @@ func (p *Program) ReleaseCheckers() {
 // NewStandaloneChecker (goblox) creates a fresh, unpooled type checker for p so callers can process
 // large projects in bounded-memory waves and drop each wave's checker immediately when finished.
 func (p *Program) NewStandaloneChecker() *checker.Checker {
-	c, _ := checker.NewChecker(p, p.opts.Tracing)
+	var tracer *checker.Tracer
+	if p.opts.Tracing != nil {
+		tracer = checker.NewTracer(p.opts.Tracing, 0)
+	}
+	c, _ := checker.NewChecker(p, tracer)
 	return c
 }
 
