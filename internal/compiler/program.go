@@ -66,6 +66,36 @@ func (p *Program) ReleaseCheckers() {
 	p.compilerCheckerPool = pool
 }
 
+// GetBindAndCheckDiagnosticsWithChecker (goblox) returns the bind and check diagnostics of sourceFile
+// using its already-locked checker so check and transform can run back-to-back per file.
+func (p *Program) GetBindAndCheckDiagnosticsWithChecker(ctx context.Context, fileChecker *checker.Checker, sourceFile *ast.SourceFile) []*ast.Diagnostic {
+	return p.getBindAndCheckDiagnosticsWithChecker(ctx, fileChecker, sourceFile)
+}
+
+// EmitBuilderSignatureWithChecker (goblox) emits the builder signature .d.ts of sourceFile using an
+// already-acquired checker and reusable text writer, avoiding per-file WorkGroup and pool allocations.
+func (p *Program) EmitBuilderSignatureWithChecker(fileChecker *checker.Checker, sourceFile *ast.SourceFile, writer printer.EmitTextWriter, writeFile WriteFile) {
+	if writer == nil {
+		writer = printer.NewTextWriter(p.Options().NewLine.GetNewLineCharacter(), 0)
+	} else {
+		writer.Clear()
+	}
+	host := &emitHost{
+		program:      p,
+		emitResolver: fileChecker.GetEmitResolver(),
+	}
+	e := &emitter{
+		writer:     writer,
+		host:       host,
+		sourceFile: sourceFile,
+		emitOnly:   EmitOnlyBuilderSignature,
+		writeFile:  writeFile,
+		tr:         p.opts.Tracing,
+	}
+	e.paths = outputpaths.GetOutputPathsFor(sourceFile, host.Options(), host, outputpaths.ForceEmitPaths{Dts: true})
+	e.emit()
+}
+
 func (p *ProgramOptions) canUseProjectReferenceSource() bool {
 	return p.UseSourceOfProjectReference && !p.Config.CompilerOptions().DisableSourceOfProjectReferenceRedirect.IsTrue()
 }

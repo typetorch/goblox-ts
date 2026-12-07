@@ -8,34 +8,49 @@ import (
 	"github.com/microsoft/typescript-go/internal/jsnum"
 )
 
-// Ports of LuauRenderer/nodes/**/*.ts, one function per file.
+// Ports of LuauRenderer/nodes/**/*.ts, writing directly into state.out to avoid intermediate allocations.
 
 // expressions/indexable
 
-func renderCallExpression(state *RenderState, node *CallExpression) string {
-	return Render(state, node.Expression) + "(" + renderArguments(state, node.Args) + ")"
+func writeCallExpression(state *RenderState, node *CallExpression) {
+	writeNode(state, node.Expression)
+	state.out.WriteByte('(')
+	writeSeparatedNodes(state, node.Args)
+	state.out.WriteByte(')')
 }
 
-func renderComputedIndexExpression(state *RenderState, node *ComputedIndexExpression) string {
-	expStr := Render(state, node.Expression)
+func writeComputedIndexExpression(state *RenderState, node *ComputedIndexExpression) {
+	writeNode(state, node.Expression)
 	if index, ok := node.Index.(*StringLiteral); ok && IsValidIdentifier(index.Value) {
-		return expStr + "." + index.Value
+		state.out.WriteByte('.')
+		state.out.WriteString(index.Value)
+		return
 	}
-	indexStr := Render(state, node.Index)
-	return expStr + "[" + indexStr + "]"
+	state.out.WriteByte('[')
+	writeNode(state, node.Index)
+	state.out.WriteByte(']')
 }
 
-func renderIdentifier(state *RenderState, node *Identifier) string {
-	Assert(IsValidIdentifier(node.Name), `Invalid Luau Identifier: "`+node.Name+`"`)
-	return node.Name
+func writeIdentifier(state *RenderState, node *Identifier) {
+	if !IsValidIdentifier(node.Name) {
+		Assert(false, `Invalid Luau Identifier: "`+node.Name+`"`)
+	}
+	state.out.WriteString(node.Name)
 }
 
-func renderMethodCallExpression(state *RenderState, node *MethodCallExpression) string {
-	Assert(IsValidIdentifier(node.Name))
-	return Render(state, node.Expression) + ":" + node.Name + "(" + renderArguments(state, node.Args) + ")"
+func writeMethodCallExpression(state *RenderState, node *MethodCallExpression) {
+	if !IsValidIdentifier(node.Name) {
+		Assert(false)
+	}
+	writeNode(state, node.Expression)
+	state.out.WriteByte(':')
+	state.out.WriteString(node.Name)
+	state.out.WriteByte('(')
+	writeSeparatedNodes(state, node.Args)
+	state.out.WriteByte(')')
 }
 
-func renderParenthesizedExpression(state *RenderState, node *ParenthesizedExpression) string {
+func writeParenthesizedExpression(state *RenderState, node *ParenthesizedExpression) {
 	// skip nested parentheses
 	expression := node.Expression
 	for {
@@ -46,136 +61,180 @@ func renderParenthesizedExpression(state *RenderState, node *ParenthesizedExpres
 		expression = p.Expression
 	}
 	if IsSimple(expression) {
-		return Render(state, node.Expression)
+		writeNode(state, node.Expression)
+		return
 	}
-	return "(" + Render(state, node.Expression) + ")"
+	state.out.WriteByte('(')
+	writeNode(state, node.Expression)
+	state.out.WriteByte(')')
 }
 
-func renderPropertyAccessExpression(state *RenderState, node *PropertyAccessExpression) string {
-	expStr := Render(state, node.Expression)
+func writePropertyAccessExpression(state *RenderState, node *PropertyAccessExpression) {
+	writeNode(state, node.Expression)
 	nameStr := node.Name
 	if IsValidIdentifier(nameStr) {
-		return expStr + "." + nameStr
+		state.out.WriteByte('.')
+		state.out.WriteString(nameStr)
+		return
 	}
-	return expStr + `["` + nameStr + `"]`
+	state.out.WriteString(`["`)
+	state.out.WriteString(nameStr)
+	state.out.WriteString(`"]`)
 }
 
-func renderTemporaryIdentifier(state *RenderState, node *TemporaryIdentifier) string {
+func writeTemporaryIdentifier(state *RenderState, node *TemporaryIdentifier) {
 	name := state.GetTempName(node)
-	Assert(IsValidIdentifier(name), `Invalid Temporary Identifier: "`+name+`"`)
-	return name
+	if !IsValidIdentifier(name) {
+		Assert(false, `Invalid Temporary Identifier: "`+name+`"`)
+	}
+	state.out.WriteString(name)
 }
 
 // expressions
 
-func renderArray(state *RenderState, node *Array) string {
+func writeArray(state *RenderState, node *Array) {
 	if node.Members.IsEmpty() {
-		return "{}"
+		state.out.WriteString("{}")
+		return
 	}
-	membersStr := strings.Join(renderList(state, node.Members), ", ")
-	return "{ " + membersStr + " }"
+	state.out.WriteString("{ ")
+	writeSeparatedNodes(state, node.Members)
+	state.out.WriteString(" }")
 }
 
-func renderBinaryExpression(state *RenderState, node *BinaryExpression) string {
-	result := Render(state, node.Left) + " " + node.Operator + " " + Render(state, node.Right)
-	if needsParentheses(node) {
-		result = "(" + result + ")"
+func writeBinaryExpression(state *RenderState, node *BinaryExpression) {
+	parens := needsParentheses(node)
+	if parens {
+		state.out.WriteByte('(')
 	}
-	return result
+	writeNode(state, node.Left)
+	state.out.WriteByte(' ')
+	state.out.WriteString(string(node.Operator))
+	state.out.WriteByte(' ')
+	writeNode(state, node.Right)
+	if parens {
+		state.out.WriteByte(')')
+	}
 }
 
-func renderFunctionExpression(state *RenderState, node *FunctionExpression) string {
+func writeFunctionExpression(state *RenderState, node *FunctionExpression) {
 	if node.Statements.IsEmpty() {
-		return "function(" + renderParameters(state, node.Parameters, node.HasDotDotDot) + ") end"
+		state.out.WriteString("function(")
+		writeParameters(state, node.Parameters, node.HasDotDotDot)
+		state.out.WriteString(") end")
+		return
 	}
-	result := ""
-	result += state.Newline("function(" + renderParameters(state, node.Parameters, node.HasDotDotDot) + ")")
-	result += state.Block(func() string { return RenderStatements(state, node.Statements) })
-	result += state.Indented("end")
-	return result
+	state.out.WriteString("function(")
+	writeParameters(state, node.Parameters, node.HasDotDotDot)
+	state.out.WriteString(")\n")
+	writeBlock(state, node.Statements)
+	state.out.WriteString(state.indent)
+	state.out.WriteString("end")
 }
 
-func renderIfExpression(state *RenderState, node *IfExpression) string {
-	result := "if " + Render(state, node.Condition) + " then " + Render(state, node.Expression) + " "
+func writeIfExpression(state *RenderState, node *IfExpression) {
+	parens := needsParentheses(node)
+	if parens {
+		state.out.WriteByte('(')
+	}
+	state.out.WriteString("if ")
+	writeNode(state, node.Condition)
+	state.out.WriteString(" then ")
+	writeNode(state, node.Expression)
+	state.out.WriteByte(' ')
 
 	currentAlternative := node.Alternative
-	var elseIfs strings.Builder
 	for {
 		alternative, ok := currentAlternative.(*IfExpression)
 		if !ok {
 			break
 		}
-		condition := Render(state, alternative.Condition)
-		expression := Render(state, alternative.Expression)
-		elseIfs.WriteString("elseif " + condition + " then " + expression + " ")
+		state.out.WriteString("elseif ")
+		writeNode(state, alternative.Condition)
+		state.out.WriteString(" then ")
+		writeNode(state, alternative.Expression)
+		state.out.WriteByte(' ')
 		currentAlternative = alternative.Alternative
 	}
-	result += elseIfs.String()
 
-	result += "else " + Render(state, currentAlternative)
-
-	if needsParentheses(node) {
-		result = "(" + result + ")"
+	state.out.WriteString("else ")
+	writeNode(state, currentAlternative)
+	if parens {
+		state.out.WriteByte(')')
 	}
-	return result
 }
 
-func renderInterpolatedString(state *RenderState, node *InterpolatedString) string {
-	var result strings.Builder
-	result.WriteString("`")
-	node.Parts.ForEach(func(part Node) {
-		expressionStr := Render(state, part)
+func writeInterpolatedString(state *RenderState, node *InterpolatedString) {
+	state.out.WriteByte('`')
+	for listNode := node.Parts.Head; listNode != nil; listNode = listNode.Next {
+		part := listNode.Value
 		if IsInterpolatedStringPart(part) {
-			result.WriteString(expressionStr)
+			writeNode(state, part)
 		} else {
-			result.WriteString("{")
+			state.out.WriteByte('{')
 			// `{{}}` is invalid, so we wrap it in parenthesis
 			if IsTable(part) {
-				expressionStr = "(" + expressionStr + ")"
+				state.out.WriteByte('(')
+				writeNode(state, part)
+				state.out.WriteByte(')')
+			} else {
+				writeNode(state, part)
 			}
-			result.WriteString(expressionStr)
-			result.WriteString("}")
+			state.out.WriteByte('}')
 		}
-	})
-	result.WriteString("`")
-	return result.String()
+	}
+	state.out.WriteByte('`')
 }
 
-func renderTableFields(state *RenderState, fields *List, renderField func(field Node) string) string {
+func writeTableFields(state *RenderState, fields *List, writeField func(field Node)) {
 	if fields.IsEmpty() {
-		return "{}"
+		state.out.WriteString("{}")
+		return
 	}
-	var result strings.Builder
-	result.WriteString("{\n")
-	state.Block(func() string {
-		fields.ForEach(func(field Node) { result.WriteString(state.Line(renderField(field))) })
-		return ""
+	state.out.WriteString("{\n")
+	state.pushIndent()
+	for listNode := fields.Head; listNode != nil; listNode = listNode.Next {
+		state.out.WriteString(state.indent)
+		writeField(listNode.Value)
+		state.out.WriteByte('\n')
+	}
+	state.popIndent()
+	state.out.WriteString(state.indent)
+	state.out.WriteByte('}')
+}
+
+func writeMap(state *RenderState, node *Map) {
+	writeTableFields(state, node.Fields, func(field Node) {
+		writeNode(state, field)
+		state.out.WriteByte(',')
 	})
-	result.WriteString(state.Indented("}"))
-	return result.String()
 }
 
-func renderMap(state *RenderState, node *Map) string {
-	return renderTableFields(state, node.Fields, func(field Node) string { return Render(state, field) + "," })
+func writeMixedTable(state *RenderState, node *MixedTable) {
+	writeTableFields(state, node.Fields, func(field Node) {
+		writeNode(state, field)
+		state.out.WriteByte(',')
+	})
 }
 
-func renderMixedTable(state *RenderState, node *MixedTable) string {
-	return renderTableFields(state, node.Fields, func(field Node) string { return Render(state, field) + "," })
-}
-
-func renderNumberLiteral(state *RenderState, node *NumberLiteral) string {
+func writeNumberLiteral(state *RenderState, node *NumberLiteral) {
 	if IsValidNumberLiteral(node.Value) {
-		return node.Value
+		state.out.WriteString(node.Value)
+		return
 	}
-	return jsnum.FromString(strings.ReplaceAll(node.Value, "_", "")).String()
+	state.out.WriteString(jsnum.FromString(strings.ReplaceAll(node.Value, "_", "")).String())
 }
 
-func renderSet(state *RenderState, node *Set) string {
-	return renderTableFields(state, node.Members, func(member Node) string {
+func writeSet(state *RenderState, node *Set) {
+	writeTableFields(state, node.Members, func(member Node) {
 		if s, ok := member.(*StringLiteral); ok && IsValidIdentifier(s.Value) {
-			return s.Value + " = true,"
+			state.out.WriteString(s.Value)
+			state.out.WriteString(" = true,")
+			return
 		}
-		return "[" + Render(state, member) + "] = true,"
+		state.out.WriteByte('[')
+		writeNode(state, member)
+		state.out.WriteString("] = true,")
 	})
 }
 
@@ -200,23 +259,41 @@ func needsBracketSpacing(node *StringLiteral) bool {
 	return false
 }
 
-func renderStringLiteral(state *RenderState, node *StringLiteral) string {
+func writeStringLiteral(state *RenderState, node *StringLiteral) {
 	if node.Quote != "" {
-		return node.Quote + node.Value + node.Quote
+		state.out.WriteString(node.Quote)
+		state.out.WriteString(node.Value)
+		state.out.WriteString(node.Quote)
+		return
 	}
 
-	isMultiline := strings.Contains(node.Value, "\n")
-	if !isMultiline && !strings.Contains(node.Value, `"`) {
-		return `"` + node.Value + `"`
-	} else if !isMultiline && !strings.Contains(node.Value, "'") {
-		return "'" + node.Value + "'"
+	isMultiline := strings.IndexByte(node.Value, '\n') >= 0
+	if !isMultiline && strings.IndexByte(node.Value, '"') < 0 {
+		state.out.WriteByte('"')
+		state.out.WriteString(node.Value)
+		state.out.WriteByte('"')
+		return
+	} else if !isMultiline && strings.IndexByte(node.Value, '\'') < 0 {
+		state.out.WriteByte('\'')
+		state.out.WriteString(node.Value)
+		state.out.WriteByte('\'')
+		return
 	}
 	eqStr := getSafeBracketEquals(node.Value)
-	spacing := ""
-	if needsBracketSpacing(node) {
-		spacing = " "
+	spacing := needsBracketSpacing(node)
+	if spacing {
+		state.out.WriteByte(' ')
 	}
-	return spacing + "[" + eqStr + "[" + node.Value + "]" + eqStr + "]" + spacing
+	state.out.WriteByte('[')
+	state.out.WriteString(eqStr)
+	state.out.WriteByte('[')
+	state.out.WriteString(node.Value)
+	state.out.WriteByte(']')
+	state.out.WriteString(eqStr)
+	state.out.WriteByte(']')
+	if spacing {
+		state.out.WriteByte(' ')
+	}
 }
 
 func unaryNeedsSpace(node *UnaryExpression) bool {
@@ -234,73 +311,91 @@ func unaryNeedsSpace(node *UnaryExpression) bool {
 	return false
 }
 
-func renderUnaryExpression(state *RenderState, node *UnaryExpression) string {
-	opStr := node.Operator
+func writeUnaryExpression(state *RenderState, node *UnaryExpression) {
+	parens := needsParentheses(node)
+	if parens {
+		state.out.WriteByte('(')
+	}
+	state.out.WriteString(string(node.Operator))
 	if unaryNeedsSpace(node) {
-		opStr += " "
+		state.out.WriteByte(' ')
 	}
-
-	result := opStr + Render(state, node.Expression)
-	if needsParentheses(node) {
-		result = "(" + result + ")"
+	writeNode(state, node.Expression)
+	if parens {
+		state.out.WriteByte(')')
 	}
-	return result
 }
 
 // fields
 
 var interpolatedStringPartRegex = regexp.MustCompile(`(\\(?:u\{[a-fA-F0-9]+\}|\r\n|[\s\S]))|([{}]|\r\n?|\n)`)
 
-func renderInterpolatedStringPart(state *RenderState, node *InterpolatedStringPart) string {
-	// consume complete escapes so an escaped backslash cannot start a unicode escape
+func writeInterpolatedStringPart(state *RenderState, node *InterpolatedStringPart) {
 	text := node.Text
-	var result strings.Builder
+	if !strings.ContainsAny(text, "\\{}\r\n") {
+		state.out.WriteString(text)
+		return
+	}
+	// consume complete escapes so an escaped backslash cannot start a unicode escape
 	last := 0
 	for _, m := range interpolatedStringPartRegex.FindAllStringSubmatchIndex(text, -1) {
-		result.WriteString(text[last:m[0]])
+		state.out.WriteString(text[last:m[0]])
 		if m[2] >= 0 {
-			result.WriteString(text[m[2]:m[3]])
+			state.out.WriteString(text[m[2]:m[3]])
 		} else {
-			result.WriteString(`\`)
-			result.WriteString(text[m[4]:m[5]])
+			state.out.WriteByte('\\')
+			state.out.WriteString(text[m[4]:m[5]])
 		}
 		last = m[1]
 	}
-	result.WriteString(text[last:])
-	return result.String()
+	state.out.WriteString(text[last:])
 }
 
-func renderMapField(state *RenderState, node *MapField) string {
-	valueStr := Render(state, node.Value)
+func writeMapField(state *RenderState, node *MapField) {
 	if index, ok := node.Index.(*StringLiteral); ok && IsValidIdentifier(index.Value) {
-		return index.Value + " = " + valueStr
+		state.out.WriteString(index.Value)
+		state.out.WriteString(" = ")
+		writeNode(state, node.Value)
+		return
 	}
-	indexStr := Render(state, node.Index)
-	return "[" + indexStr + "] = " + valueStr
+	state.out.WriteByte('[')
+	writeNode(state, node.Index)
+	state.out.WriteString("] = ")
+	writeNode(state, node.Value)
 }
 
 // statements
 
-func renderListOrNode(state *RenderState, value ListOrNode) string {
+func writeListOrNode(state *RenderState, value ListOrNode) {
 	if l, ok := value.(*List); ok {
 		Assert(!l.IsEmpty())
-		return strings.Join(renderList(state, l), ", ")
+		writeSeparatedNodes(state, l)
+		return
 	}
-	return Render(state, value.(Node))
+	writeNode(state, value.(Node))
 }
 
-func renderAssignment(state *RenderState, node *Assignment) string {
-	leftStr := renderListOrNode(state, node.Left)
-	rightStr := renderListOrNode(state, node.Right)
-	return state.Line(leftStr+" "+node.Operator+" "+rightStr, node)
+func writeAssignment(state *RenderState, node *Assignment) {
+	state.out.WriteString(state.indent)
+	writeListOrNode(state, node.Left)
+	state.out.WriteByte(' ')
+	state.out.WriteString(string(node.Operator))
+	state.out.WriteByte(' ')
+	writeListOrNode(state, node.Right)
+	state.out.WriteString(getEnding(state, node))
+	state.out.WriteByte('\n')
 }
 
-func renderBreakStatement(state *RenderState) string {
-	return state.Line("break")
+func writeBreakStatement(state *RenderState) {
+	state.out.WriteString(state.indent)
+	state.out.WriteString("break\n")
 }
 
-func renderCallStatement(state *RenderState, node *CallStatement) string {
-	return state.Line(Render(state, node.Expression), node)
+func writeCallStatement(state *RenderState, node *CallStatement) {
+	state.out.WriteString(state.indent)
+	writeNode(state, node.Expression)
+	state.out.WriteString(getEnding(state, node))
+	state.out.WriteByte('\n')
 }
 
 // jsTrimIsEmpty is `text.trim() === ""` with JavaScript's definition of whitespace.
@@ -313,170 +408,199 @@ func jsTrimIsEmpty(text string) bool {
 	return true
 }
 
-func renderComment(state *RenderState, node *Comment) string {
+func writeComment(state *RenderState, node *Comment) {
+	if strings.IndexByte(node.Text, '\n') < 0 {
+		state.out.WriteString(state.indent)
+		state.out.WriteString("--")
+		state.out.WriteString(node.Text)
+		state.out.WriteByte('\n')
+		return
+	}
 	lines := strings.Split(node.Text, "\n")
-	if len(lines) > 1 {
-		eqStr := getSafeBracketEquals(node.Text)
-		result := state.Line("--[" + eqStr + "[")
-		// indenting a blank line would only add trailing whitespace
-		result += state.Block(func() string {
-			var b strings.Builder
-			for _, line := range lines {
-				if jsTrimIsEmpty(line) {
-					b.WriteString(state.Newline(""))
-				} else {
-					b.WriteString(state.Line(line))
-				}
-			}
-			return b.String()
-		})
-		result += state.Line("]" + eqStr + "]")
-		return result
-	}
-	var b strings.Builder
+	eqStr := getSafeBracketEquals(node.Text)
+	state.out.WriteString(state.indent)
+	state.out.WriteString("--[")
+	state.out.WriteString(eqStr)
+	state.out.WriteString("[\n")
+	// indenting a blank line would only add trailing whitespace
+	state.pushIndent()
 	for _, line := range lines {
-		b.WriteString(state.Line("--" + line))
+		if jsTrimIsEmpty(line) {
+			state.out.WriteByte('\n')
+		} else {
+			state.out.WriteString(state.indent)
+			state.out.WriteString(line)
+			state.out.WriteByte('\n')
+		}
 	}
-	return b.String()
+	state.popIndent()
+	state.out.WriteString(state.indent)
+	state.out.WriteByte(']')
+	state.out.WriteString(eqStr)
+	state.out.WriteString("]\n")
 }
 
-func renderContinueStatement(state *RenderState) string {
-	return state.Line("continue")
+func writeContinueStatement(state *RenderState) {
+	state.out.WriteString(state.indent)
+	state.out.WriteString("continue\n")
 }
 
-func renderBlock(state *RenderState, statements *List) string {
-	return state.Block(func() string { return RenderStatements(state, statements) })
+func writeBlock(state *RenderState, statements *List) {
+	state.pushIndent()
+	writeStatements(state, statements)
+	state.popIndent()
 }
 
-func renderDoStatement(state *RenderState, node *DoStatement) string {
-	result := ""
-	result += state.Line("do")
-	result += renderBlock(state, node.Statements)
-	result += state.Line("end")
-	return result
+func writeDoStatement(state *RenderState, node *DoStatement) {
+	state.out.WriteString(state.indent)
+	state.out.WriteString("do\n")
+	writeBlock(state, node.Statements)
+	state.out.WriteString(state.indent)
+	state.out.WriteString("end\n")
 }
 
-func renderForStatement(state *RenderState, node *ForStatement) string {
-	idsStr := strings.Join(renderList(state, node.Ids), ", ")
-	if idsStr == "" {
-		idsStr = "_"
+func writeForStatement(state *RenderState, node *ForStatement) {
+	state.out.WriteString(state.indent)
+	state.out.WriteString("for ")
+	if node.Ids.IsEmpty() {
+		state.out.WriteByte('_')
+	} else {
+		writeSeparatedNodes(state, node.Ids)
 	}
-	expStr := Render(state, node.Expression)
-
-	result := ""
-	result += state.Line("for " + idsStr + " in " + expStr + " do")
-	result += renderBlock(state, node.Statements)
-	result += state.Line("end")
-	return result
+	state.out.WriteString(" in ")
+	writeNode(state, node.Expression)
+	state.out.WriteString(" do\n")
+	writeBlock(state, node.Statements)
+	state.out.WriteString(state.indent)
+	state.out.WriteString("end\n")
 }
 
-func renderFunctionDeclaration(state *RenderState, node *FunctionDeclaration) string {
+func writeFunctionDeclaration(state *RenderState, node *FunctionDeclaration) {
 	if node.Localize {
 		Assert(IsAnyIdentifier(node.Name), "local function cannot be a property")
 	}
-	nameStr := Render(state, node.Name)
-	paramStr := renderParameters(state, node.Parameters, node.HasDotDotDot)
-
-	local := ""
+	state.out.WriteString(state.indent)
 	if node.Localize {
-		local = "local "
+		state.out.WriteString("local ")
 	}
-	result := ""
-	result += state.Line(local + "function " + nameStr + "(" + paramStr + ")")
-	result += renderBlock(state, node.Statements)
-	result += state.Line("end")
-	return result
+	state.out.WriteString("function ")
+	writeNode(state, node.Name)
+	state.out.WriteByte('(')
+	writeParameters(state, node.Parameters, node.HasDotDotDot)
+	state.out.WriteString(")\n")
+	writeBlock(state, node.Statements)
+	state.out.WriteString(state.indent)
+	state.out.WriteString("end\n")
 }
 
-func renderIfStatement(state *RenderState, node *IfStatement) string {
-	result := ""
-
-	result += state.Line("if " + Render(state, node.Condition) + " then")
-	result += renderBlock(state, node.Statements)
+func writeIfStatement(state *RenderState, node *IfStatement) {
+	state.out.WriteString(state.indent)
+	state.out.WriteString("if ")
+	writeNode(state, node.Condition)
+	state.out.WriteString(" then\n")
+	writeBlock(state, node.Statements)
 
 	currentElseBody := node.ElseBody
-	var elseIfs strings.Builder
 	for {
 		elseIf, ok := currentElseBody.(*IfStatement)
 		if !ok {
 			break
 		}
-		elseIfs.WriteString(state.Line("elseif " + Render(state, elseIf.Condition) + " then"))
-		elseIfs.WriteString(renderBlock(state, elseIf.Statements))
+		state.out.WriteString(state.indent)
+		state.out.WriteString("elseif ")
+		writeNode(state, elseIf.Condition)
+		state.out.WriteString(" then\n")
+		writeBlock(state, elseIf.Statements)
 		currentElseBody = elseIf.ElseBody
 	}
-	result += elseIfs.String()
 
 	if statements, ok := currentElseBody.(*List); ok && statements != nil && statements.IsNonEmpty() {
-		result += state.Line("else")
-		result += renderBlock(state, statements)
+		state.out.WriteString(state.indent)
+		state.out.WriteString("else\n")
+		writeBlock(state, statements)
 	}
 
-	result += state.Line("end")
-	return result
+	state.out.WriteString(state.indent)
+	state.out.WriteString("end\n")
 }
 
-func renderMethodDeclaration(state *RenderState, node *MethodDeclaration) string {
-	result := ""
-	result += state.Line("function " + Render(state, node.Expression) + ":" + node.Name + "(" + renderParameters(state, node.Parameters, node.HasDotDotDot) + ")")
-	result += renderBlock(state, node.Statements)
-	result += state.Line("end")
-	return result
+func writeMethodDeclaration(state *RenderState, node *MethodDeclaration) {
+	state.out.WriteString(state.indent)
+	state.out.WriteString("function ")
+	writeNode(state, node.Expression)
+	state.out.WriteByte(':')
+	state.out.WriteString(node.Name)
+	state.out.WriteByte('(')
+	writeParameters(state, node.Parameters, node.HasDotDotDot)
+	state.out.WriteString(")\n")
+	writeBlock(state, node.Statements)
+	state.out.WriteString(state.indent)
+	state.out.WriteString("end\n")
 }
 
-func renderNumericForStatement(state *RenderState, node *NumericForStatement) string {
-	idStr := Render(state, node.Id)
-	startStr := Render(state, node.Start)
-	endStr := Render(state, node.End)
-
-	predicateStr := startStr + ", " + endStr
+func writeNumericForStatement(state *RenderState, node *NumericForStatement) {
+	state.out.WriteString(state.indent)
+	state.out.WriteString("for ")
+	writeNode(state, node.Id)
+	state.out.WriteString(" = ")
+	writeNode(state, node.Start)
+	state.out.WriteString(", ")
+	writeNode(state, node.End)
 
 	// step of 1 can be omitted
 	if node.Step != nil {
 		step, isNumber := node.Step.(*NumberLiteral)
 		if !isNumber || jsnum.FromString(step.Value) != 1 {
-			predicateStr += ", " + Render(state, node.Step)
+			state.out.WriteString(", ")
+			writeNode(state, node.Step)
 		}
 	}
 
-	result := ""
-	result += state.Line("for " + idStr + " = " + predicateStr + " do")
-	result += renderBlock(state, node.Statements)
-	result += state.Line("end")
-	return result
+	state.out.WriteString(" do\n")
+	writeBlock(state, node.Statements)
+	state.out.WriteString(state.indent)
+	state.out.WriteString("end\n")
 }
 
-func renderRepeatStatement(state *RenderState, node *RepeatStatement) string {
-	result := ""
-	result += state.Line("repeat")
-	result += renderBlock(state, node.Statements)
-	result += state.Line("until " + Render(state, node.Condition))
-	return result
+func writeRepeatStatement(state *RenderState, node *RepeatStatement) {
+	state.out.WriteString(state.indent)
+	state.out.WriteString("repeat\n")
+	writeBlock(state, node.Statements)
+	state.out.WriteString(state.indent)
+	state.out.WriteString("until ")
+	writeNode(state, node.Condition)
+	state.out.WriteByte('\n')
 }
 
-func renderReturnStatement(state *RenderState, node *ReturnStatement) string {
-	var expStr string
+func writeReturnStatement(state *RenderState, node *ReturnStatement) {
+	state.out.WriteString(state.indent)
+	state.out.WriteString("return ")
 	if l, ok := node.Expression.(*List); ok {
-		expStr = strings.Join(renderList(state, l), ", ")
+		writeSeparatedNodes(state, l)
 	} else {
-		expStr = Render(state, node.Expression.(Node))
+		writeNode(state, node.Expression.(Node))
 	}
-	return state.Line("return " + expStr)
+	state.out.WriteByte('\n')
 }
 
-func renderVariableDeclaration(state *RenderState, node *VariableDeclaration) string {
-	leftStr := renderListOrNode(state, node.Left)
+func writeVariableDeclaration(state *RenderState, node *VariableDeclaration) {
+	state.out.WriteString(state.indent)
+	state.out.WriteString("local ")
+	writeListOrNode(state, node.Left)
 	if node.Right != nil {
-		rightStr := renderListOrNode(state, node.Right)
-		return state.Line("local "+leftStr+" = "+rightStr, node)
+		state.out.WriteString(" = ")
+		writeListOrNode(state, node.Right)
 	}
-	return state.Line("local "+leftStr, node)
+	state.out.WriteString(getEnding(state, node))
+	state.out.WriteByte('\n')
 }
 
-func renderWhileStatement(state *RenderState, node *WhileStatement) string {
-	result := ""
-	result += state.Line("while " + Render(state, node.Condition) + " do")
-	result += renderBlock(state, node.Statements)
-	result += state.Line("end")
-	return result
+func writeWhileStatement(state *RenderState, node *WhileStatement) {
+	state.out.WriteString(state.indent)
+	state.out.WriteString("while ")
+	writeNode(state, node.Condition)
+	state.out.WriteString(" do\n")
+	writeBlock(state, node.Statements)
+	state.out.WriteString(state.indent)
+	state.out.WriteString("end\n")
 }

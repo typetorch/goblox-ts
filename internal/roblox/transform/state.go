@@ -110,6 +110,13 @@ type MultiTransformState struct {
 	IsReportedByMultipleDefinitionsCache map[*ast.Symbol]bool
 	GetModuleExportsCache                map[*ast.Symbol][]*ast.Symbol
 	GetModuleExportsAliasMapCache        map[*ast.Symbol]map[*ast.Symbol]luau.Expression
+	FirstConstructSymbolCache            map[*checker.Type]*ast.Symbol
+	IsConstantSymbolCache                map[*ast.Symbol]bool
+	IsBuiltinLibraryCache                map[*ast.Symbol]bool
+
+	// cached normalized paths
+	typesPath           string
+	normalizedTypeRoots map[string]bool
 
 	// isRobloxType's predicate, built once: it needs the path of @rbxts/types.
 	isRobloxTypeCheck TypeCheck
@@ -134,6 +141,9 @@ func NewMultiTransformState() *MultiTransformState {
 		IsReportedByMultipleDefinitionsCache: map[*ast.Symbol]bool{},
 		GetModuleExportsCache:                map[*ast.Symbol][]*ast.Symbol{},
 		GetModuleExportsAliasMapCache:        map[*ast.Symbol]map[*ast.Symbol]luau.Expression{},
+		FirstConstructSymbolCache:            map[*checker.Type]*ast.Symbol{},
+		IsConstantSymbolCache:                map[*ast.Symbol]bool{},
+		IsBuiltinLibraryCache:                map[*ast.Symbol]bool{},
 	}
 }
 
@@ -324,13 +334,18 @@ type TransformState struct {
 	SourceFile             *ast.SourceFile
 
 	isInReplicatedFirst bool
+	sourceOutPath       string
+	sourceRbxPath       rojo.RbxPath
 	tryUsesStack        []*TryUses
 
 	HoistsByStatement map[*ast.Node][]*ast.Node
 	// IsHoisted is tri-state like the TypeScript Map: absent, false or true.
 	IsHoisted map[*ast.Symbol]bool
 
-	getTypeCache map[*ast.Node]*checker.Type
+	getTypeCache   map[*ast.Node]*checker.Type
+	symbolCache    map[*ast.Node]*ast.Symbol
+	bindingUsage   *BindingUsage
+	commentFactory ast.NodeFactory
 
 	UsesRuntimeLib bool
 
@@ -380,6 +395,8 @@ func NewTransformState(
 	}
 	sourceOutPath := pathTranslator.GetOutputPath(sourceFile.FileName())
 	rbxPath := rojoResolver.GetRbxPathFromFilePath(sourceOutPath)
+	state.sourceOutPath = sourceOutPath
+	state.sourceRbxPath = rbxPath
 	state.isInReplicatedFirst = len(rbxPath) > 0 && rbxPath[0] == "ReplicatedFirst"
 	return state
 }
@@ -424,17 +441,37 @@ func (s *TransformState) GetLeadingComments(node *ast.Node) *luau.List {
 }
 
 func (s *TransformState) getLeadingCommentsAt(pos int) *luau.List {
-	result := luau.MakeList()
-	factory := &ast.NodeFactory{}
-	for commentRange := range scanner.GetLeadingCommentRanges(factory, s.sourceFileText, pos) {
-		source := s.sourceFileText[commentRange.Pos():commentRange.End()]
-		var text string
-		if commentRange.Kind == ast.KindSingleLineCommentTrivia {
-			text = source[2:]
-		} else {
-			text = getBlockCommentText(source)
+	// Fast path: skip ASCII whitespace; if the next byte cannot start a comment ('/'), avoid
+	// invoking the scanner or allocating a luau.List.
+	text := s.sourceFileText
+	i := pos
+	for i < len(text) {
+		c := text[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			i++
+			continue
 		}
-		result.Push(luau.NewComment(text))
+		if c != '/' && c < 0x80 {
+			return nil
+		}
+		break
+	}
+	if i >= len(text) {
+		return nil
+	}
+	var result *luau.List
+	for commentRange := range scanner.GetLeadingCommentRanges(&s.commentFactory, text, pos) {
+		source := text[commentRange.Pos():commentRange.End()]
+		var commentText string
+		if commentRange.Kind == ast.KindSingleLineCommentTrivia {
+			commentText = source[2:]
+		} else {
+			commentText = getBlockCommentText(source)
+		}
+		if result == nil {
+			result = luau.MakeList()
+		}
+		result.Push(luau.NewComment(commentText))
 	}
 	return result
 }
@@ -442,19 +479,45 @@ func (s *TransformState) getLeadingCommentsAt(pos int) *luau.List {
 // sourceComments is getLeadingCommentsAt for the output. StripComments keeps only the `//!` directives at the
 // top of the file: they change how Luau compiles it, and anywhere else they are plain comments.
 func (s *TransformState) sourceComments(pos int) *luau.List {
-	comments := s.getLeadingCommentsAt(pos)
-	if !s.Data.ProjectOptions.StripComments {
-		return comments
-	}
-	result := luau.MakeList()
-	if pos == 0 {
+	if s.Data != nil && s.Data.ProjectOptions.StripComments {
+		if pos != 0 {
+			return nil
+		}
+		comments := s.getLeadingCommentsAt(0)
+		if comments.IsEmpty() {
+			return nil
+		}
+		var result *luau.List
 		comments.ForEach(func(comment luau.Node) {
 			if strings.HasPrefix(comment.(*luau.Comment).Text, "!") {
+				if result == nil {
+					result = luau.MakeList()
+				}
 				result.Push(comment)
 			}
 		})
+		return result
 	}
-	return result
+	return s.getLeadingCommentsAt(pos)
+}
+
+// GetSymbol returns the cached symbol at node (handling shorthand property assignments).
+func (s *TransformState) GetSymbol(node *ast.Node) *ast.Symbol {
+	if s.symbolCache != nil {
+		if sym, ok := s.symbolCache[node]; ok {
+			return sym
+		}
+	} else {
+		s.symbolCache = make(map[*ast.Node]*ast.Symbol, 64)
+	}
+	var sym *ast.Symbol
+	if node.Parent != nil && ast.IsShorthandPropertyAssignment(node.Parent) {
+		sym = s.TypeChecker.GetShorthandAssignmentValueSymbol(node.Parent)
+	} else {
+		sym = s.TypeChecker.GetSymbolAtLocation(node)
+	}
+	s.symbolCache[node] = sym
+	return sym
 }
 
 // GetType is the (cached) type of a node, looked up on its outermost parenthesized/asserted form. The cache is
@@ -503,8 +566,12 @@ func (s *TransformState) CreateRuntimeLibImport(sourceFile *ast.SourceFile) luau
 			// create a variable declaration for this call
 			return luau.Create(&luau.VariableDeclaration{Left: luau.Globals.TS, Right: expression})
 		}
-		sourceOutPath := s.PathTranslator.GetOutputPath(sourceFile.FileName())
-		rbxPath := s.RojoResolver.GetRbxPathFromFilePath(sourceOutPath)
+		sourceOutPath := s.sourceOutPath
+		rbxPath := s.sourceRbxPath
+		if sourceOutPath == "" || sourceFile != s.SourceFile {
+			sourceOutPath = s.PathTranslator.GetOutputPath(sourceFile.FileName())
+			rbxPath = s.RojoResolver.GetRbxPathFromFilePath(sourceOutPath)
+		}
 		if rbxPath == nil {
 			DiagnosticService.AddDiagnostic(diagnostics.Errors.NoRojoData.CreateWithRange(
 				sourceFile, sourceFile.Loc, nodepath.Relative(s.Data.ProjectPath, sourceOutPath), false,

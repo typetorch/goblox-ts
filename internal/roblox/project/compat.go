@@ -40,11 +40,17 @@ const compilerTypesIterableFile = "/@rbxts/compiler-types/types/Iterable.d.ts"
 
 type compatFS struct {
 	vfs.FS
+	realOS bool
 }
 
 // WrapCompatFS returns fs with the TypeScript 7 compatibility rewrites applied on read.
 func WrapCompatFS(fs vfs.FS) vfs.FS {
 	return &compatFS{FS: fs}
+}
+
+func isRealOSFS(fs vfs.FS) bool {
+	c, ok := fs.(*compatFS)
+	return ok && c.realOS
 }
 
 func (f *compatFS) ReadFile(path string) (string, bool) {

@@ -49,16 +49,105 @@ func isIdentifierText(id string) bool {
 // IsValidIdentifier returns true if the given string is a valid Luau identifier, and does not conflict
 // with a temporary identifier.
 func IsValidIdentifier(id string) bool {
-	return !LuauReservedKeywords[id] && isIdentifierText(id)
+	if !isIdentifierText(id) {
+		return false
+	}
+	// Longest Luau keyword is "function" (8 bytes), shortest is "do"/"if"/"in"/"or" (2 bytes).
+	if len(id) >= 2 && len(id) <= 8 && id[0] >= 'a' && id[0] <= 'w' {
+		return !LuauReservedKeywords[id]
+	}
+	return true
 }
 
-var (
-	decimalLiteralRegex     = regexp.MustCompile(`^(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?_*\d[\d_]*)?$`)
-	binaryLiteralRegex      = regexp.MustCompile(`^0_*[bB]_*[01][01_]*$`)
-	hexadecimalLiteralRegex = regexp.MustCompile(`^0_*[xX]_*[\da-fA-F][\da-fA-F_]*$`)
-)
+func isASCIIHex(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
 
 // IsValidNumberLiteral is LuauAST/util/isValidNumberLiteral.ts.
+// Matches decimal (`(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][+-]?_*\d[\d_]*)?`),
+// binary (`0_*[bB]_*[01][01_]*`), or hexadecimal (`0_*[xX]_*[\da-fA-F][\da-fA-F_]*`).
 func IsValidNumberLiteral(text string) bool {
-	return decimalLiteralRegex.MatchString(text) || binaryLiteralRegex.MatchString(text) || hexadecimalLiteralRegex.MatchString(text)
+	n := len(text)
+	if n == 0 {
+		return false
+	}
+	if text[0] == '0' {
+		i := 1
+		for i < n && text[i] == '_' {
+			i++
+		}
+		if i < n && (text[i] == 'b' || text[i] == 'B') {
+			i++
+			for i < n && text[i] == '_' {
+				i++
+			}
+			if i >= n || (text[i] != '0' && text[i] != '1') {
+				return false
+			}
+			for i++; i < n; i++ {
+				if text[i] != '0' && text[i] != '1' && text[i] != '_' {
+					return false
+				}
+			}
+			return true
+		}
+		if i < n && (text[i] == 'x' || text[i] == 'X') {
+			i++
+			for i < n && text[i] == '_' {
+				i++
+			}
+			if i >= n || !isASCIIHex(text[i]) {
+				return false
+			}
+			for i++; i < n; i++ {
+				if !isASCIIHex(text[i]) && text[i] != '_' {
+					return false
+				}
+			}
+			return true
+		}
+	}
+
+	i := 0
+	if text[0] >= '0' && text[0] <= '9' {
+		i++
+		for i < n && ((text[i] >= '0' && text[i] <= '9') || text[i] == '_') {
+			i++
+		}
+		if i < n && text[i] == '.' {
+			i++
+			for i < n && ((text[i] >= '0' && text[i] <= '9') || text[i] == '_') {
+				i++
+			}
+		}
+	} else if text[0] == '.' {
+		i++
+		if i >= n || text[i] < '0' || text[i] > '9' {
+			return false
+		}
+		i++
+		for i < n && ((text[i] >= '0' && text[i] <= '9') || text[i] == '_') {
+			i++
+		}
+	} else {
+		return false
+	}
+
+	if i < n && (text[i] == 'e' || text[i] == 'E') {
+		i++
+		if i < n && (text[i] == '+' || text[i] == '-') {
+			i++
+		}
+		for i < n && text[i] == '_' {
+			i++
+		}
+		if i >= n || text[i] < '0' || text[i] > '9' {
+			return false
+		}
+		i++
+		for i < n && ((text[i] >= '0' && text[i] <= '9') || text[i] == '_') {
+			i++
+		}
+	}
+	return i == n
 }

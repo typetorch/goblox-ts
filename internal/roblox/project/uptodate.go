@@ -9,9 +9,13 @@ package project
 import (
 	"bytes"
 	"cmp"
+	"encoding/hex"
+	"io"
 	"os"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/microsoft/typescript-go/internal/core"
 	"github.com/microsoft/typescript-go/internal/execute/incremental"
@@ -20,6 +24,7 @@ import (
 	"github.com/microsoft/typescript-go/internal/roblox/transform"
 	"github.com/microsoft/typescript-go/internal/tspath"
 	"github.com/microsoft/typescript-go/internal/vfs"
+	"github.com/zeebo/xxh3"
 )
 
 // upToDateState is what the last good build saves for tryUpToDate.
@@ -40,8 +45,9 @@ type upToDateState struct {
 }
 
 type upToDateInput struct {
-	FileName string `json:"fileName"`
-	Hash     string `json:"hash"`
+	FileName string       `json:"fileName"`
+	Hash     string       `json:"hash"`
+	Stat     fileStatMeta `json:"stat,omitzero"`
 }
 
 type upToDateSource struct {
@@ -95,7 +101,8 @@ func (b *incrementalBuild) upToDateState(state *incrementalState) *upToDateState
 	wg := core.NewWorkGroup(false)
 	for i, file := range files {
 		wg.Queue(func() {
-			result.Inputs[i] = upToDateInput{FileName: file.FileName(), Hash: incremental.ComputeHash(file.Text(), false)}
+			stat, _ := readFileStatMeta(file.FileName())
+			result.Inputs[i] = upToDateInput{FileName: file.FileName(), Hash: incremental.ComputeHash(file.Text(), false), Stat: stat}
 		})
 	}
 	wg.RunAndWait()
@@ -163,8 +170,8 @@ func packageFiles(inputs []upToDateInput) []upToDateInput {
 	wg := core.NewWorkGroup(false)
 	for i := range files {
 		wg.Queue(func() {
-			if text, err := os.ReadFile(files[i].FileName); err == nil {
-				files[i].Hash = incremental.ComputeHash(string(text), false)
+			if h, ok := hashOSFile(files[i].FileName); ok {
+				files[i].Hash = h
 			}
 		})
 	}
@@ -274,12 +281,59 @@ func tryUpToDate(fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData, c
 	return result, true, nil
 }
 
+var hashBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+// hashOSFile hashes the file at path with xxh3.Hash128 using a pooled byte buffer (zero string copy).
+func hashOSFile(path string) (string, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	bp := hashBufPool.Get().(*[]byte)
+	defer hashBufPool.Put(bp)
+	buf := *bp
+	h := xxh3.New()
+	for {
+		n, readErr := f.Read(buf)
+		if n > 0 {
+			_, _ = h.Write(buf[:n])
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return "", false
+		}
+	}
+	sum := h.Sum128().Bytes()
+	return hex.EncodeToString(sum[:]), true
+}
+
 // sameInputs reports whether every input still has the text it had, read as the program reads it.
 func sameInputs(fs vfs.FS, inputs []upToDateInput) bool {
 	same := make([]bool, len(inputs))
+	nowNano := time.Now().UnixNano()
+	// Only use OS stat/open fast-paths when the VFS is backed by the real OS filesystem.
+	useOS := isRealOSFS(fs)
 	wg := core.NewWorkGroup(false)
 	for i, input := range inputs {
 		wg.Queue(func() {
+			if useOS && !strings.HasSuffix(input.FileName, compilerTypesIterableFile) {
+				if input.Stat.matchesUnracy(input.FileName, nowNano) {
+					same[i] = true
+					return
+				}
+				if h, ok := hashOSFile(input.FileName); ok {
+					same[i] = h == input.Hash
+					return
+				}
+			}
 			text, ok := fs.ReadFile(input.FileName)
 			same[i] = ok && incremental.ComputeHash(text, false) == input.Hash
 		})
@@ -293,8 +347,11 @@ func sameInputs(fs vfs.FS, inputs []upToDateInput) bool {
 func upToDateOutputs(saved *upToDateState, files map[string]*incrementalFile, pathTranslator *rojo.PathTranslator, options *core.CompilerOptions) bool {
 	declarationMaps := options.GetAreDeclarationMapsEnabled()
 	isStale := func(path string, hash string) bool {
-		text, err := os.ReadFile(path)
-		return err != nil || hash == "" || incremental.ComputeHash(string(text), false) != hash
+		if hash == "" {
+			return true
+		}
+		h, ok := hashOSFile(path)
+		return !ok || h != hash
 	}
 	stale := make([]bool, len(saved.SourceFiles))
 	wg := core.NewWorkGroup(false)

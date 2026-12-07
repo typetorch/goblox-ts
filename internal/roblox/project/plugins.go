@@ -62,6 +62,9 @@ type PluginOptions struct {
 	Files []*ast.SourceFile
 	// PrintUnchanged prints and parses again the files no plugin changed too.
 	PrintUnchanged bool
+	// StripComments means comments are omitted from Luau output, so unchanged files do not need
+	// reprinting just for block-comment reindentation.
+	StripComments bool
 	// Reused maps the file name of files outside of Files to the text the plugins printed for them in an
 	// earlier build (incremental builds).
 	Reused map[string]string
@@ -237,7 +240,7 @@ func runPluginsOnFile(program *compiler.Program, c *checker.Checker, plugins []P
 	for _, plugin := range plugins {
 		transformed = plugin.TransformSourceFile(tc, transformed)
 	}
-	if transformed != file || opts.PrintUnchanged || !reprintKeepsBlockComments(file.Text()) {
+	if transformed != file || opts.PrintUnchanged || (!opts.StripComments && !reprintKeepsBlockComments(file.Text())) {
 		p := printer.NewPrinter(printer.PrinterOptions{NewLine: core.NewLineKindLF}, printer.PrintHandlers{}, emitContext)
 		result.printed = true
 		result.text = removeNonNullAccessParens(file.FileName(), transformed, p.EmitSourceFile(transformed))

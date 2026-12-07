@@ -10,8 +10,14 @@ import (
 // ensureTransformOrder is TSTransformer/util/ensureTransformOrder.ts ensureTransformOrder.
 // A nil transformer is the TS default, transformExpression.
 func ensureTransformOrder(state *TransformState, prereqs *Prereqs, nodes []*ast.Node, transformer func(*TransformState, *Prereqs, *ast.Node) luau.Expression) []luau.Expression {
+	if len(nodes) == 0 {
+		return nil
+	}
 	if transformer == nil {
 		transformer = transformExpression
+	}
+	if len(nodes) == 1 {
+		return []luau.Expression{transformer(state, prereqs, nodes[0])}
 	}
 	type expressionInfo struct {
 		expression       luau.Expression

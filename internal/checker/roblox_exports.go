@@ -124,33 +124,52 @@ func (c *Checker) GetContextualSignature(node *ast.Node) *Signature {
 	return c.getContextualSignature(node)
 }
 
-// expressionTypeCache memoizes checkExpressionEx for the transform's type queries (EnableExpressionTypeCache).
+// expressionTypeCache memoizes checkExpressionEx across checkSourceFile and the transform's type queries.
+// While readEnabled is false (during checkSourceFile), checkExpressionEx still runs uncached so every
+// diagnostic is emitted, and records the resulting type of non-speculative CheckModeNormal expressions.
+// Once readEnabled is true (during transform and builder-signature emit), both CheckModeNormal and
+// CheckModeTypeOnly read and populate the same map (CheckModeTypeOnly only suppresses diagnostics in
+// checkBinaryExpression, never changing the returned *Type).
 type expressionTypeCache struct {
-	normal   map[*ast.Node]*Type
-	typeOnly map[*ast.Node]*Type
+	types       map[*ast.Node]*Type
+	readEnabled bool
 }
 
-// EnableExpressionTypeCache memoizes the types of expressions from here on, until DisableExpressionTypeCache.
-// Only for a checker whose files are already checked and whose diagnostics were already collected: the transform
-// asks for the types of nested expressions over and over (GetTypeAtLocation on `a.b.c.d` checks `a.b.c`, `a.b` and
-// `a` again, so a chain costs quadratic time), and nothing reads the diagnostics a repeated check would add again.
-//
-// A type is cached only when it can't depend on what is being checked around the expression: in normal or
-// type-only mode (the modes of getTypeOfExpression and of the checks of its operands), with no contextual type or
-// inference context pushed (overload resolution, inference), no control flow loop under analysis (its types are
-// transient, see checkExpressionCachedEx) and no type resolution in progress (a circularity gives a temporary
-// answer).
-func (c *Checker) EnableExpressionTypeCache() {
+func (c *Checker) canUseExpressionTypeCache(checkMode CheckMode) bool {
+	return checkMode&^CheckModeTypeOnly == 0 && len(c.contextualInfos) == 0 && len(c.inferenceContextInfos) == 0 &&
+		len(c.flowLoopStack) == 0 && len(c.typeResolutions) == 0 && len(c.contextualBindingPatterns) == 0 &&
+		c.apparentArgumentCount == nil && !c.isInferencePartiallyBlocked && !c.flowAnalysisDisabled
+}
+
+// BeginRecordExpressionTypes records expression types computed during checkSourceFile without skipping any check.
+func (c *Checker) BeginRecordExpressionTypes() {
 	if c.expressionTypeCache == nil {
-		c.expressionTypeCache = &expressionTypeCache{normal: map[*ast.Node]*Type{}, typeOnly: map[*ast.Node]*Type{}}
+		c.expressionTypeCache = &expressionTypeCache{types: make(map[*ast.Node]*Type, 256)}
+	} else {
+		clear(c.expressionTypeCache.types)
+		c.expressionTypeCache.readEnabled = false
 	}
 }
 
-// ClearExpressionTypeCache drops the cached types (between files, to bound the memory).
+// EnableExpressionTypeCache enables reading (and continuing to populate) the cached expression types.
+// Only for a checker whose file is already checked and whose diagnostics were already collected.
+func (c *Checker) EnableExpressionTypeCache() {
+	if c.expressionTypeCache == nil {
+		c.expressionTypeCache = &expressionTypeCache{types: make(map[*ast.Node]*Type, 256), readEnabled: true}
+	} else {
+		c.expressionTypeCache.readEnabled = true
+	}
+}
+
+// ClearExpressionTypeCache drops the cached types (between files, to bound memory).
 func (c *Checker) ClearExpressionTypeCache() {
 	if c.expressionTypeCache != nil {
-		clear(c.expressionTypeCache.normal)
-		clear(c.expressionTypeCache.typeOnly)
+		if len(c.expressionTypeCache.types) > 2048 {
+			c.expressionTypeCache.types = make(map[*ast.Node]*Type, 256)
+		} else {
+			clear(c.expressionTypeCache.types)
+		}
+		c.expressionTypeCache.readEnabled = false
 	}
 }
 
@@ -159,24 +178,55 @@ func (c *Checker) DisableExpressionTypeCache() {
 	c.expressionTypeCache = nil
 }
 
-func (c *Checker) checkExpressionExCached(node *ast.Node, checkMode CheckMode) *Type {
-	if checkMode&^CheckModeTypeOnly != 0 || len(c.contextualInfos) != 0 || len(c.inferenceContextInfos) != 0 ||
-		len(c.flowLoopStack) != 0 || len(c.typeResolutions) != 0 || len(c.contextualBindingPatterns) != 0 ||
-		c.apparentArgumentCount != nil || c.isInferencePartiallyBlocked || c.flowAnalysisDisabled {
-		return c.checkExpressionExUncached(node, checkMode)
+// PruneFileTransientCaches drops file-local control-flow memoization caches after a file is checked and
+// transformed so their entries do not accumulate across hundreds of files in a build.
+func (c *Checker) PruneFileTransientCaches() {
+	c.flowTypeCache = nil
+	if len(c.flowLoopCache) > 64 {
+		c.flowLoopCache = make(map[FlowLoopKey]*Type)
+	} else {
+		clear(c.flowLoopCache)
 	}
-	cache := c.expressionTypeCache.normal
-	if checkMode == CheckModeTypeOnly {
-		cache = c.expressionTypeCache.typeOnly
+	if len(c.flowNodeReachable) > 64 {
+		c.flowNodeReachable = make(map[*ast.FlowNode]bool)
+	} else {
+		clear(c.flowNodeReachable)
 	}
-	if t, ok := cache[node]; ok {
+	if len(c.flowNodePostSuper) > 64 {
+		c.flowNodePostSuper = make(map[*ast.FlowNode]bool)
+	} else {
+		clear(c.flowNodePostSuper)
+	}
+	c.lastFlowNode = nil
+}
+
+func (c *Checker) getCachedExpressionType(node *ast.Node) *Type {
+	cache := c.expressionTypeCache
+	if !cache.readEnabled || !c.canUseExpressionTypeCache(CheckModeTypeOnly) {
+		return nil
+	}
+	if t, ok := cache.types[node]; ok {
 		c.instantiationCount = 0
 		return t
 	}
+	return nil
+}
+
+func (c *Checker) checkExpressionExCached(node *ast.Node, checkMode CheckMode) *Type {
+	if !c.canUseExpressionTypeCache(checkMode) {
+		return c.checkExpressionExUncached(node, checkMode)
+	}
+	cache := c.expressionTypeCache
+	if cache.readEnabled {
+		if t, ok := cache.types[node]; ok {
+			c.instantiationCount = 0
+			return t
+		}
+	}
 	t := c.checkExpressionExUncached(node, checkMode)
 	// the cache can be disabled or cleared during the check only by its owner, between queries
-	if c.expressionTypeCache != nil {
-		cache[node] = t
+	if c.expressionTypeCache != nil && (cache.readEnabled || checkMode == CheckModeNormal) {
+		c.expressionTypeCache.types[node] = t
 	}
 	return t
 }

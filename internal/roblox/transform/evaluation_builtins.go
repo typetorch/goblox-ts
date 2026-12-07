@@ -21,11 +21,42 @@ var PURE_MATH = map[string]bool{
 	"sin": true, "sinh": true, "sqrt": true, "tan": true, "tanh": true,
 }
 
+func getTypesPath(state *TransformState) string {
+	if mts := state.MultiTransformState; mts != nil {
+		if mts.typesPath == "" {
+			mts.typesPath = nodepath.Join(state.Data.NodeModulesPath, RBXTS_SCOPE, "types")
+		}
+		return mts.typesPath
+	}
+	return nodepath.Join(state.Data.NodeModulesPath, RBXTS_SCOPE, "types")
+}
+
 func isBuiltinDeclaration(state *TransformState, declaration *ast.Node) bool {
 	return isPathDescendantOf(
 		ast.GetSourceFileOfNode(declaration).FileName(),
-		nodepath.Join(state.Data.NodeModulesPath, RBXTS_SCOPE, "types"),
+		getTypesPath(state),
 	)
+}
+
+func isBuiltinLibrarySymbol(state *TransformState, symbol *ast.Symbol) bool {
+	if mts := state.MultiTransformState; mts != nil {
+		if v, ok := mts.IsBuiltinLibraryCache[symbol]; ok {
+			return v
+		}
+	}
+	declarations := symbol.Declarations
+	assert(declarations != nil)
+	res := len(declarations) > 0
+	for _, d := range declarations {
+		if !(ast.IsModuleDeclaration(d) && isBuiltinDeclaration(state, d)) {
+			res = false
+			break
+		}
+	}
+	if mts := state.MultiTransformState; mts != nil {
+		mts.IsBuiltinLibraryCache[symbol] = res
+	}
+	return res
 }
 
 // isBuiltinLibrary is TSTransformer/util/evaluation/builtins.ts isBuiltinLibrary: check declaration
@@ -34,24 +65,20 @@ func isBuiltinLibrary(state *TransformState, node *ast.Node) bool {
 	if !ast.IsIdentifier(node) || !LIBRARIES[node.Text()] {
 		return false
 	}
-	symbol := state.TypeChecker.GetSymbolAtLocation(node)
+	symbol := state.GetSymbol(node)
 	assert(symbol != nil)
-	declarations := symbol.Declarations
-	assert(declarations != nil)
-	if len(declarations) == 0 {
-		return false
-	}
-	for _, d := range declarations {
-		if !(ast.IsModuleDeclaration(d) && isBuiltinDeclaration(state, d)) {
-			return false
-		}
-	}
-	return true
+	return isBuiltinLibrarySymbol(state, symbol)
 }
 
 // tryMarkBuiltinLibrary is TSTransformer/util/evaluation/builtins.ts tryMarkBuiltinLibrary.
 func tryMarkBuiltinLibrary(state *TransformState, node *ast.Node, expression luau.Expression) {
 	if isBuiltinLibrary(state, node) {
+		markConstantReference(expression)
+	}
+}
+
+func tryMarkBuiltinLibraryWithSymbol(state *TransformState, node *ast.Node, symbol *ast.Symbol, expression luau.Expression) {
+	if ast.IsIdentifier(node) && LIBRARIES[node.Text()] && isBuiltinLibrarySymbol(state, symbol) {
 		markConstantReference(expression)
 	}
 }

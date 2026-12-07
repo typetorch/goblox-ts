@@ -390,18 +390,31 @@ func walkTypes(t *checker.Type, callback func(t *checker.Type)) {
 
 func getFirstConstructSymbol(state *TransformState, expression *ast.Node) *ast.Symbol {
 	t := state.GetType(expression)
+	if mts := state.MultiTransformState; mts != nil {
+		if sym, ok := mts.FirstConstructSymbolCache[t]; ok {
+			return sym
+		}
+	}
+	var result *ast.Symbol
 	if symbol := t.Symbol(); symbol != nil {
 		for _, declaration := range symbol.Declarations {
 			if ast.IsInterfaceDeclaration(declaration) {
 				for _, member := range declaration.Members() {
 					if ast.IsConstructSignatureDeclaration(member) {
-						return member.Symbol()
+						result = member.Symbol()
+						break
 					}
+				}
+				if result != nil {
+					break
 				}
 			}
 		}
 	}
-	return nil
+	if mts := state.MultiTransformState; mts != nil {
+		mts.FirstConstructSymbolCache[t] = result
+	}
+	return result
 }
 
 func getFirstDefinedSymbol(state *TransformState, t *checker.Type) *ast.Symbol {

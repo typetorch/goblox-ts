@@ -5,10 +5,9 @@ import (
 	"runtime/debug"
 )
 
-// gcPercent is goblox's GOGC. A build allocates a lot and keeps most of it to the end, so collecting less
-// often pays: a fresh gnome-game build (647 files, 2-core laptop) took 24% less CPU and 18% less wall time
-// at 400 than at Go's 100, for 30% more peak memory (1.19 GB against 0.91 GB).
-const gcPercent = 400
+// gcPercent is goblox's GOGC. Keep it at Go's default 100 so dead checker/transform allocations are
+// reclaimed promptly instead of ballooning peak RSS on memory-constrained machines.
+const gcPercent = 100
 
 // TuneGC sets gcPercent and a soft memory limit of a third of the physical memory (at least 1 GiB), so the
 // GC collects sooner on a machine that has little. GOGC or GOMEMLIMIT in the environment leave Go's own

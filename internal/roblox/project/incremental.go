@@ -235,8 +235,11 @@ func staleOutputs(state *incrementalState, pathTranslator *rojo.PathTranslator, 
 	options := program.Options()
 	declarationMaps := options.GetAreDeclarationMapsEnabled()
 	isStale := func(path string, hash string) bool {
-		text, err := os.ReadFile(path)
-		return err != nil || hash == "" || incremental.ComputeHash(string(text), false) != hash
+		if hash == "" {
+			return true
+		}
+		h, ok := hashOSFile(path)
+		return !ok || h != hash
 	}
 	stale := make([]bool, len(sourceFiles))
 	wg := core.NewWorkGroup(false)

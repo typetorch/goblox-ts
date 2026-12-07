@@ -16,40 +16,78 @@ type BindingUsage struct {
 }
 
 func getBindingUsage(state *TransformState, sourceFile *ast.SourceFile) *BindingUsage {
+	if sourceFile == state.SourceFile && state.bindingUsage != nil {
+		return state.bindingUsage
+	}
 	cache := state.MultiTransformState.BindingUsageBySourceFile
 	usage := cache[sourceFile]
 	if usage == nil {
 		captured := map[*ast.Symbol]bool{}
 		writtenByClosure := map[*ast.Symbol]bool{}
+		var currentFn *ast.Node
 		var visit func(node *ast.Node) bool
 		visit = func(node *ast.Node) bool {
+			switch node.Kind {
+			case ast.KindInterfaceDeclaration, ast.KindTypeAliasDeclaration,
+				ast.KindImportDeclaration, ast.KindExportDeclaration:
+				return false
+			}
+			if ast.IsTypeNode(node) {
+				return false
+			}
 			if ast.IsIdentifier(node) {
+				// Skip property names in non-shorthand positions where the identifier is never a value binding reference
+				if parent := node.Parent; parent != nil {
+					switch parent.Kind {
+					case ast.KindPropertyAccessExpression:
+						if parent.Name() == node {
+							return false
+						}
+					case ast.KindPropertyAssignment, ast.KindMethodDeclaration, ast.KindPropertyDeclaration,
+						ast.KindGetAccessor, ast.KindSetAccessor, ast.KindEnumMember:
+						if parent.Name() == node {
+							return false
+						}
+					}
+				}
 				var symbol *ast.Symbol
-				if ast.IsShorthandPropertyAssignment(node.Parent) {
+				if sourceFile == state.SourceFile {
+					symbol = state.GetSymbol(node)
+				} else if ast.IsShorthandPropertyAssignment(node.Parent) {
 					symbol = state.TypeChecker.GetShorthandAssignmentValueSymbol(node.Parent)
 				} else {
 					symbol = state.TypeChecker.GetSymbolAtLocation(node)
 				}
-				var declaration *ast.Node
 				if symbol != nil {
-					declaration = symbol.ValueDeclaration
-				}
-				if symbol != nil &&
-					declaration != nil &&
-					ast.GetSourceFileOfNode(declaration) == sourceFile &&
-					enclosingFunction(declaration) != enclosingFunction(node) {
-					captured[symbol] = true
-					if ast.IsAssignmentTarget(node) {
-						writtenByClosure[symbol] = true
+					declaration := symbol.ValueDeclaration
+					if declaration != nil &&
+						ast.GetSourceFileOfNode(declaration) == sourceFile &&
+						enclosingFunction(declaration) != currentFn {
+						captured[symbol] = true
+						if ast.IsAssignmentTarget(node) {
+							writtenByClosure[symbol] = true
+						}
 					}
 				}
+				return false
+			}
+			if ast.IsFunctionLike(node) {
+				prevFn := currentFn
+				currentFn = node
+				node.ForEachChild(visit)
+				currentFn = prevFn
+				return false
 			}
 			node.ForEachChild(visit)
 			return false
 		}
 		visit(sourceFile.AsNode())
 		usage = &BindingUsage{Captured: captured, WrittenByClosure: writtenByClosure}
-		cache[sourceFile] = usage
+		if sourceFile == state.SourceFile {
+			state.bindingUsage = usage
+		} else {
+			cache[sourceFile] = usage
+		}
 	}
 	return usage
 }

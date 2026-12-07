@@ -12,138 +12,167 @@ func itoa(i int) string { return strconv.Itoa(i) }
 // Render returns a string that represents the given syntax node as Luau code. It is called
 // recursively until the node is completely rendered.
 func Render(state *RenderState, node Node) string {
+	var saved strings.Builder
+	saved, state.out = state.out, saved
+	writeNode(state, node)
+	result := state.out.String()
+	state.out = saved
+	return result
+}
+
+func writeNode(state *RenderState, node Node) {
 	switch n := node.(type) {
 	// indexable expressions
 	case *Identifier:
-		return renderIdentifier(state, n)
+		writeIdentifier(state, n)
 	case *TemporaryIdentifier:
-		return renderTemporaryIdentifier(state, n)
+		writeTemporaryIdentifier(state, n)
 	case *ComputedIndexExpression:
-		return renderComputedIndexExpression(state, n)
+		writeComputedIndexExpression(state, n)
 	case *PropertyAccessExpression:
-		return renderPropertyAccessExpression(state, n)
+		writePropertyAccessExpression(state, n)
 	case *CallExpression:
-		return renderCallExpression(state, n)
+		writeCallExpression(state, n)
 	case *MethodCallExpression:
-		return renderMethodCallExpression(state, n)
+		writeMethodCallExpression(state, n)
 	case *ParenthesizedExpression:
-		return renderParenthesizedExpression(state, n)
+		writeParenthesizedExpression(state, n)
 
 	// expressions
 	case *None:
 		Assert(false, "Cannot render None")
 	case *NilLiteral:
-		return "nil"
+		state.out.WriteString("nil")
 	case *FalseLiteral:
-		return "false"
+		state.out.WriteString("false")
 	case *TrueLiteral:
-		return "true"
+		state.out.WriteString("true")
 	case *NumberLiteral:
-		return renderNumberLiteral(state, n)
+		writeNumberLiteral(state, n)
 	case *StringLiteral:
-		return renderStringLiteral(state, n)
+		writeStringLiteral(state, n)
 	case *VarArgsLiteral:
-		return "..."
+		state.out.WriteString("...")
 	case *FunctionExpression:
-		return renderFunctionExpression(state, n)
+		writeFunctionExpression(state, n)
 	case *BinaryExpression:
-		return renderBinaryExpression(state, n)
+		writeBinaryExpression(state, n)
 	case *UnaryExpression:
-		return renderUnaryExpression(state, n)
+		writeUnaryExpression(state, n)
 	case *IfExpression:
-		return renderIfExpression(state, n)
+		writeIfExpression(state, n)
 	case *InterpolatedString:
-		return renderInterpolatedString(state, n)
+		writeInterpolatedString(state, n)
 	case *Array:
-		return renderArray(state, n)
+		writeArray(state, n)
 	case *Map:
-		return renderMap(state, n)
+		writeMap(state, n)
 	case *Set:
-		return renderSet(state, n)
+		writeSet(state, n)
 	case *MixedTable:
-		return renderMixedTable(state, n)
+		writeMixedTable(state, n)
 
 	// statements
 	case *Assignment:
-		return renderAssignment(state, n)
+		writeAssignment(state, n)
 	case *BreakStatement:
-		return renderBreakStatement(state)
+		writeBreakStatement(state)
 	case *CallStatement:
-		return renderCallStatement(state, n)
+		writeCallStatement(state, n)
 	case *ContinueStatement:
-		return renderContinueStatement(state)
+		writeContinueStatement(state)
 	case *DoStatement:
-		return renderDoStatement(state, n)
+		writeDoStatement(state, n)
 	case *WhileStatement:
-		return renderWhileStatement(state, n)
+		writeWhileStatement(state, n)
 	case *RepeatStatement:
-		return renderRepeatStatement(state, n)
+		writeRepeatStatement(state, n)
 	case *IfStatement:
-		return renderIfStatement(state, n)
+		writeIfStatement(state, n)
 	case *NumericForStatement:
-		return renderNumericForStatement(state, n)
+		writeNumericForStatement(state, n)
 	case *ForStatement:
-		return renderForStatement(state, n)
+		writeForStatement(state, n)
 	case *FunctionDeclaration:
-		return renderFunctionDeclaration(state, n)
+		writeFunctionDeclaration(state, n)
 	case *MethodDeclaration:
-		return renderMethodDeclaration(state, n)
+		writeMethodDeclaration(state, n)
 	case *VariableDeclaration:
-		return renderVariableDeclaration(state, n)
+		writeVariableDeclaration(state, n)
 	case *ReturnStatement:
-		return renderReturnStatement(state, n)
+		writeReturnStatement(state, n)
 	case *Comment:
-		return renderComment(state, n)
+		writeComment(state, n)
 
 	// fields
 	case *MapField:
-		return renderMapField(state, n)
+		writeMapField(state, n)
 	case *InterpolatedStringPart:
-		return renderInterpolatedStringPart(state, n)
+		writeInterpolatedStringPart(state, n)
+	default:
+		panic("luau.Render: unknown node")
 	}
-	panic("luau.Render: unknown node")
 }
 
 // RenderAST returns a string that represents the given syntax tree as Luau code.
 func RenderAST(ast *List) string {
 	state := NewRenderState()
 	SolveTempIds(state, ast)
-	return RenderStatements(state, ast)
+	state.out.Grow(2048)
+	writeStatements(state, ast)
+	return state.out.String()
 }
 
 // RenderStatements renders the given list of statements. Each list node is pushed onto the state's
 // list node stack while it renders, so statements can look at their next sibling.
 func RenderStatements(state *RenderState, statements *List) string {
-	var result strings.Builder
+	var saved strings.Builder
+	saved, state.out = state.out, saved
+	writeStatements(state, statements)
+	result := state.out.String()
+	state.out = saved
+	return result
+}
+
+func writeStatements(state *RenderState, statements *List) {
+	if statements == nil {
+		return
+	}
 	hasFinalStatement := false
 	for listNode := statements.Head; listNode != nil; listNode = listNode.Next {
-		Assert(!hasFinalStatement || IsComment(listNode.Value), "Cannot render statement after break, continue, or return!")
+		if hasFinalStatement && !IsComment(listNode.Value) {
+			Assert(false, "Cannot render statement after break, continue, or return!")
+		}
 		hasFinalStatement = hasFinalStatement || IsFinalStatement(listNode.Value)
 
 		state.PushListNode(listNode)
-		result.WriteString(Render(state, listNode.Value))
+		writeNode(state, listNode.Value)
 		state.PopListNode()
 	}
-	return result.String()
 }
 
-func renderList(state *RenderState, list *List) []string {
-	return ListMapToArray(list, func(v Node) string { return Render(state, v) })
-}
-
-// renderArguments renders the given list of expressions into a string separated by commas.
-func renderArguments(state *RenderState, expressions *List) string {
-	return strings.Join(renderList(state, expressions), ", ")
-}
-
-// renderParameters renders the parameters of a function-like node separated by commas, adding `...`
-// when hasDotDotDot is true.
-func renderParameters(state *RenderState, parameters *List, hasDotDotDot bool) string {
-	paramStrs := renderList(state, parameters)
-	if hasDotDotDot {
-		paramStrs = append(paramStrs, "...")
+func writeSeparatedNodes(state *RenderState, list *List) {
+	if list == nil {
+		return
 	}
-	return strings.Join(paramStrs, ", ")
+	first := true
+	for listNode := list.Head; listNode != nil; listNode = listNode.Next {
+		if !first {
+			state.out.WriteString(", ")
+		}
+		first = false
+		writeNode(state, listNode.Value)
+	}
+}
+
+func writeParameters(state *RenderState, parameters *List, hasDotDotDot bool) {
+	writeSeparatedNodes(state, parameters)
+	if hasDotDotDot {
+		if parameters.IsNonEmpty() {
+			state.out.WriteString(", ")
+		}
+		state.out.WriteString("...")
+	}
 }
 
 func getSafeBracketEquals(str string) string {

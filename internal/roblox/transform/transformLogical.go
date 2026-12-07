@@ -3,6 +3,8 @@ package transform
 // Port of TSTransformer/nodes/transformLogical.ts.
 
 import (
+	"slices"
+
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/checker"
 	"github.com/microsoft/typescript-go/internal/roblox/luau"
@@ -22,12 +24,14 @@ type logicalConditionBuilder func(prereqs *Prereqs, conditionId *luau.TemporaryI
 //
 // i.e. using `&&` as our operator, `a && b && c` -> `[a, b, c]`
 func flattenByOperator(node *ast.Node, operatorKind ast.Kind) []*ast.Node {
-	var result []*ast.Node
+	var buf [8]*ast.Node
+	result := buf[:0]
 	for ast.IsBinaryExpression(node) && node.AsBinaryExpression().OperatorToken.Kind == operatorKind {
-		result = append([]*ast.Node{node.AsBinaryExpression().Right}, result...)
+		result = append(result, node.AsBinaryExpression().Right)
 		node = node.AsBinaryExpression().Left
 	}
-	result = append([]*ast.Node{node}, result...)
+	result = append(result, node)
+	slices.Reverse(result)
 	return result
 }
 
@@ -108,19 +112,21 @@ func buildLogicalChainPrereqs(
 //
 //	[{ expression: a and b, inline: true }, { expression: c, inline: false }]
 func mergeInlineExpressions(chain []*logicalChainItem, binaryOperator luau.BinaryOperator) []*logicalChainItem {
+	out := 0
 	for i := 0; i < len(chain); i++ {
 		info := chain[i]
-		if info.inline {
+		if info.inline && i+1 < len(chain) && chain[i+1].inline {
 			exps := []luau.Expression{info.expression}
-			j := i + 1
-			for j < len(chain) && chain[j].inline {
-				exps = append(exps, chain[j].expression)
-				chain = append(chain[:j], chain[j+1:]...)
+			for i+1 < len(chain) && chain[i+1].inline {
+				i++
+				exps = append(exps, chain[i].expression)
 			}
 			info.expression = binaryExpressionChain(exps, binaryOperator)
 		}
+		chain[out] = info
+		out++
 	}
-	return chain
+	return chain[:out]
 }
 
 // buildInlineConditionExpression solves the simple case for `&&` / `||` where items can be inlined into

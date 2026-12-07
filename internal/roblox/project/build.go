@@ -8,6 +8,7 @@ package project
 import (
 	"context"
 	"errors"
+	iofs "io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -25,6 +26,7 @@ import (
 	"github.com/microsoft/typescript-go/internal/tsoptions"
 	"github.com/microsoft/typescript-go/internal/tspath"
 	"github.com/microsoft/typescript-go/internal/vfs"
+	"github.com/microsoft/typescript-go/internal/vfs/cachedvfs"
 )
 
 // BuildOptions configures Build.
@@ -344,48 +346,76 @@ func collectProjectOutputs(fs vfs.FS, emitted []emittedOutput, compilerOptions *
 		cachePath = projectPathKey(fs, incrementalCachePath(pathTranslator.BuildInfoOutputPath))
 	}
 
-	var walk func(input string)
-	walk = func(input string) {
+	var walkFile func(input string)
+	walkFile = func(input string) {
 		for _, root := range excluded {
 			if transform.IsPathDescendantOf(input, root) {
 				return
 			}
 		}
-		info, statErr := os.Stat(input)
-		if statErr != nil {
+		// a composite root can include deployment configs beside tsconfig, not just source assets
+		isDeploymentConfig := nodepath.Dirname(input) == data.ProjectPath && deploymentConfigRegex.MatchString(nodepath.Basename(input))
+		if configPaths[projectPathKey(fs, input)] || (buildInfoPath != "" && (projectPathKey(fs, input) == buildInfoPath || projectPathKey(fs, input) == cachePath)) || isDeploymentConfig {
 			return
 		}
-		if info.IsDir() {
-			if nodepath.Basename(input) == "node_modules" || nodepath.Basename(input) == ".git" {
+		if strings.HasSuffix(input, ".ts") || strings.HasSuffix(input, ".tsx") {
+			if !tspath.IsDeclarationFileName(input) || !pathTranslator.Declaration {
 				return
 			}
-			entries, _ := os.ReadDir(input)
-			for _, entry := range entries {
-				walk(nodepath.Join(input, entry.Name()))
-			}
-		} else {
-			// a composite root can include deployment configs beside tsconfig, not just source assets
-			isDeploymentConfig := nodepath.Dirname(input) == data.ProjectPath && deploymentConfigRegex.MatchString(nodepath.Basename(input))
-			if configPaths[projectPathKey(fs, input)] || (buildInfoPath != "" && (projectPathKey(fs, input) == buildInfoPath || projectPathKey(fs, input) == cachePath)) || isDeploymentConfig {
+		}
+		if checkNames {
+			checkFileName(input)
+		} else if _, ok := FILENAME_WARNINGS[nodepath.Basename(input)]; ok {
+			badName = true
+		}
+		output := pathTranslator.GetOutputPath(input)
+		addOutput(output, input)
+		outputs.assets[projectPathKey(fs, output)] = asset{input, output}
+	}
+	var walkDir func(dir string)
+	walkDir = func(dir string) {
+		for _, root := range excluded {
+			if transform.IsPathDescendantOf(dir, root) {
 				return
 			}
-			if strings.HasSuffix(input, ".ts") || strings.HasSuffix(input, ".tsx") {
-				if !tspath.IsDeclarationFileName(input) || !pathTranslator.Declaration {
-					return
+		}
+		if base := nodepath.Basename(dir); base == "node_modules" || base == ".git" {
+			return
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, entry := range entries {
+			child := nodepath.Join(dir, entry.Name())
+			mode := entry.Type()
+			if mode.IsDir() {
+				walkDir(child)
+			} else if mode&iofs.ModeSymlink != 0 {
+				info, statErr := os.Stat(child)
+				if statErr != nil {
+					continue
 				}
+				if info.IsDir() {
+					walkDir(child)
+				} else {
+					walkFile(child)
+				}
+			} else {
+				walkFile(child)
 			}
-			if checkNames {
-				checkFileName(input)
-			} else if _, ok := FILENAME_WARNINGS[nodepath.Basename(input)]; ok {
-				badName = true
-			}
-			output := pathTranslator.GetOutputPath(input)
-			addOutput(output, input)
-			outputs.assets[projectPathKey(fs, output)] = asset{input, output}
 		}
 	}
 	for _, root := range getRootDirs(compilerOptions) {
-		walk(root)
+		info, statErr := os.Stat(root)
+		if statErr != nil {
+			continue
+		}
+		if info.IsDir() {
+			walkDir(root)
+		} else {
+			walkFile(root)
+		}
 	}
 
 	// runtimes can be placed inside an output directory, including at its root
@@ -442,40 +472,43 @@ func syncProjectOutputs(fs vfs.FS, program *compiler.Program, outputs *projectOu
 		}
 	}
 
-	var clean func(directory string) error
-	clean = func(directory string) error {
+	var clean func(directory string) (empty bool, err error)
+	clean = func(directory string) (bool, error) {
 		entries, err := os.ReadDir(directory)
 		if err != nil {
-			return nil
+			return false, nil
 		}
+		remaining := 0
 		for _, entry := range entries {
 			if entry.Name() == ".git" {
+				remaining++
 				continue
 			}
 			output := nodepath.Join(directory, entry.Name())
-			info, err := os.Lstat(output)
-			if err != nil {
-				continue
-			}
-			if info.IsDir() {
-				if err := clean(output); err != nil {
-					return err
+			if entry.IsDir() {
+				childEmpty, err := clean(output)
+				if err != nil {
+					return false, err
 				}
-				if rest, _ := os.ReadDir(output); len(rest) == 0 {
+				if childEmpty {
 					if err := os.Remove(output); err != nil {
-						return err
+						return false, err
 					}
+				} else {
+					remaining++
 				}
 			} else if _, ok := outputs.files[projectPathKey(fs, output)]; !ok {
 				if err := os.RemoveAll(output); err != nil {
-					return err
+					return false, err
 				}
+			} else {
+				remaining++
 			}
 		}
-		return nil
+		return remaining == 0, nil
 	}
 	for _, root := range outputs.roots {
-		if err := clean(root); err != nil {
+		if _, err := clean(root); err != nil {
 			return err
 		}
 	}
@@ -616,7 +649,10 @@ func build(ctx context.Context, fs vfs.FS, cwd string, tsConfigPath string, opts
 
 	// ProjectGraph.refreshRojoProjects
 	if data.RojoConfigPath != "" {
-		if checkRojoProjectErr := checkRojoProject(fs, data.RojoConfigPath); checkRojoProjectErr != nil {
+		rojoCheckFS := cachedvfs.From(fs)
+		checkRojoProjectErr := checkRojoProject(rojoCheckFS, data.RojoConfigPath)
+		rojoCheckFS.DisableAndClearCache()
+		if checkRojoProjectErr != nil {
 			return nil, checkRojoProjectErr
 		}
 	}

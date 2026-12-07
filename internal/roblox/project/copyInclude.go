@@ -80,6 +80,10 @@ func outputFile(path string, contents []byte) error {
 	if err := os.MkdirAll(nodepath.Dirname(path), 0o755); err != nil {
 		return err
 	}
+	return outputFileInExistingDir(path, contents)
+}
+
+func outputFileInExistingDir(path string, contents []byte) error {
 	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		return os.WriteFile(path, contents, 0o644)
 	}

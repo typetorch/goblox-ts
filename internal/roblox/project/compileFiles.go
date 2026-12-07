@@ -13,7 +13,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +27,7 @@ import (
 	"github.com/microsoft/typescript-go/internal/core"
 	tsdiagnostics "github.com/microsoft/typescript-go/internal/diagnostics"
 	"github.com/microsoft/typescript-go/internal/json"
+	"github.com/microsoft/typescript-go/internal/printer"
 	"github.com/microsoft/typescript-go/internal/roblox/diagnostics"
 	"github.com/microsoft/typescript-go/internal/roblox/luau"
 	"github.com/microsoft/typescript-go/internal/roblox/nodepath"
@@ -189,36 +192,31 @@ func getRootDirs(compilerOptions *core.CompilerOptions) []string {
 // fileResult is what the parallel phase computes for one file.
 type fileResult struct {
 	preEmitDiagnostics   []*ast.Diagnostic
+	proxyDiagnostics     []*ast.Diagnostic
+	customDiagnostics    []*ast.Diagnostic
 	transformDiagnostics []*ast.Diagnostic
 	source               string
 	panic                string
 }
 
-// getPreEmitDiagnostics is `ts.getPreEmitDiagnostics(program, sourceFile)` for every file, checking
-// the files in parallel. configDiagnostics are the program-wide config and options diagnostics.
-func getPreEmitDiagnostics(ctx context.Context, program *compiler.Program, files []*ast.SourceFile, configDiagnostics []*ast.Diagnostic) [][]*ast.Diagnostic {
-	semantic := program.GetSemanticDiagnosticsWithoutNoEmitFiltering(ctx, files)
-	global := program.GetGlobalDiagnostics(ctx)
-	result := make([][]*ast.Diagnostic, len(files))
-	for i, file := range files {
-		var diags []*ast.Diagnostic
-		diags = append(diags, configDiagnostics...)
-		diags = append(diags, program.GetSyntacticDiagnostics(ctx, file)...)
-		diags = append(diags, global...)
-		diags = append(diags, compiler.FilterNoEmitSemanticDiagnostics(semantic[file], program.Options())...)
-		diags = append(diags, program.GetIncludeProcessorDiagnostics(file)...)
-		result[i] = FilterCompatDiagnostics(compiler.SortAndDeduplicateDiagnostics(diags))
-	}
-	return result
-}
-
-func panicMessage(value any) string {
-	return fmt.Sprintf("%v\n%s", value, debug.Stack())
-}
-
-// transformFiles transforms and renders files, one goroutine per checker. results[i] must already hold
-// the pre-emit diagnostics of files[i]; files with pre-emit errors are not transformed.
-func transformFiles(ctx context.Context, program *compiler.Program, renderTime *atomic.Int64, newState func(c *checker.Checker, services *transform.TransformServices, mts *transform.MultiTransformState, file *ast.SourceFile) *transform.TransformState, files []*ast.SourceFile, results []*fileResult) {
+// checkAndTransformFiles type-checks, transforms, renders, and (when incremental) computes the builder
+// signature of each file back-to-back on its assigned checker goroutine. Fusing the passes lets
+// transformSourceFile and builder-signature emit reuse the expression types recorded during
+// checkSourceFile while they are hot, and prunes per-file control-flow caches right after each file.
+func checkAndTransformFiles(
+	ctx context.Context,
+	proxyProgram *compiler.Program,
+	data *transform.ProjectData,
+	configDiagnostics []*ast.Diagnostic,
+	globalDiagnostics []*ast.Diagnostic,
+	inc *incrementalBuild,
+	checkTime *atomic.Int64,
+	transformTime *atomic.Int64,
+	renderTime *atomic.Int64,
+	newState func(c *checker.Checker, services *transform.TransformServices, mts *transform.MultiTransformState, file *ast.SourceFile) *transform.TransformState,
+	files []*ast.SourceFile,
+	results []*fileResult,
+) {
 	type group struct {
 		checker *checker.Checker
 		indices []int
@@ -226,10 +224,7 @@ func transformFiles(ctx context.Context, program *compiler.Program, renderTime *
 	var groups []*group
 	byChecker := map[*checker.Checker]*group{}
 	for i, file := range files {
-		if hasErrors(results[i].preEmitDiagnostics) {
-			continue
-		}
-		c, done := program.GetTypeCheckerForFile(ctx, file)
+		c, done := proxyProgram.GetTypeCheckerForFile(ctx, file)
 		done()
 		g := byChecker[c]
 		if g == nil {
@@ -240,35 +235,73 @@ func transformFiles(ctx context.Context, program *compiler.Program, renderTime *
 		g.indices = append(g.indices, i)
 	}
 
+	options := proxyProgram.Options()
+	newLine := options.NewLine.GetNewLineCharacter()
 	var wg sync.WaitGroup
 	for _, g := range groups {
 		wg.Go(func() {
-			c, done := program.GetTypeCheckerForFileExclusive(ctx, files[g.indices[0]])
+			c, done := proxyProgram.GetTypeCheckerForFileExclusive(ctx, files[g.indices[0]])
 			defer done()
-			// the files are checked: from here on the checker only answers the transform's type queries
-			c.EnableExpressionTypeCache()
 			defer c.DisableExpressionTypeCache()
 
 			var services *transform.TransformServices
 			var servicesPanic string
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						servicesPanic = panicValueMessage(r)
-					}
-				}()
-				services = transform.CreateTransformServices(c)
-			}()
+			servicesInit := false
 			multiTransformState := transform.NewMultiTransformState()
+			var sigWriter printer.EmitTextWriter
+			if inc != nil && inc.proxy != nil {
+				sigWriter = printer.NewTextWriter(newLine, 0)
+			}
 
 			for _, i := range g.indices {
 				file := files[i]
-				result := results[i]
-				c.ClearExpressionTypeCache()
-				if servicesPanic != "" {
-					result.panic = servicesPanic
+
+				checkStart := time.Now()
+				c.BeginRecordExpressionTypes()
+				sem := proxyProgram.GetBindAndCheckDiagnosticsWithChecker(ctx, c, file)
+				var diags []*ast.Diagnostic
+				diags = append(diags, configDiagnostics...)
+				diags = append(diags, proxyProgram.GetSyntacticDiagnostics(ctx, file)...)
+				diags = append(diags, globalDiagnostics...)
+				diags = append(diags, compiler.FilterNoEmitSemanticDiagnostics(sem, options)...)
+				diags = append(diags, proxyProgram.GetIncludeProcessorDiagnostics(file)...)
+				proxyDiagnostics := FilterCompatDiagnostics(compiler.SortAndDeduplicateDiagnostics(diags))
+				customDiagnostics := getCustomPreEmitDiagnostics(data, file)
+				checkTime.Add(int64(time.Since(checkStart)))
+
+				result := &fileResult{
+					preEmitDiagnostics: append(slices.Clip(proxyDiagnostics), customDiagnostics...),
+					proxyDiagnostics:   proxyDiagnostics,
+					customDiagnostics:  customDiagnostics,
+				}
+				results[i] = result
+
+				if hasErrors(result.preEmitDiagnostics) {
+					c.ClearExpressionTypeCache()
+					c.PruneFileTransientCaches()
 					continue
 				}
+
+				if !servicesInit {
+					servicesInit = true
+					func() {
+						defer func() {
+							if r := recover(); r != nil {
+								servicesPanic = panicValueMessage(r)
+							}
+						}()
+						services = transform.CreateTransformServices(c)
+					}()
+				}
+				if servicesPanic != "" {
+					result.panic = servicesPanic
+					c.ClearExpressionTypeCache()
+					c.PruneFileTransientCaches()
+					continue
+				}
+
+				c.EnableExpressionTypeCache()
+				tStart := time.Now()
 				func() {
 					defer func() {
 						if r := recover(); r != nil {
@@ -284,14 +317,23 @@ func transformFiles(ctx context.Context, program *compiler.Program, renderTime *
 						renderTime.Add(int64(time.Since(renderStart)))
 					}
 				}()
+				transformTime.Add(int64(time.Since(tStart)))
 				if result.panic != "" {
 					// drop the partial diagnostics of a failed transform
 					transform.DiagnosticService.TakeFileDiagnostics(file)
+				} else if sigWriter != nil && !hasErrors(result.transformDiagnostics) {
+					inc.proxy.ComputeSignatureWithChecker(c, file, sigWriter)
 				}
+				c.ClearExpressionTypeCache()
+				c.PruneFileTransientCaches()
 			}
 		})
 	}
 	wg.Wait()
+}
+
+func panicMessage(value any) string {
+	return fmt.Sprintf("%v\n%s", value, debug.Stack())
 }
 
 func panicValueMessage(r any) string {
@@ -377,11 +419,18 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 		}
 	})
 
-	var pkgRojoResolvers []*rojo.RojoResolver
-	for _, typeRoot := range compilerOptions.TypeRoots {
-		pkgRojoResolvers = append(pkgRojoResolvers, rojo.Synthetic(rojoFS, typeRoot))
+	projectType := data.ProjectOptions.Type
+	if projectType == "" {
+		projectType = inferProjectType(data, rojoResolver)
 	}
-	nodeModulesPathMapping := createNodeModulesPathMapping(fs, compilerOptions.TypeRoots)
+
+	var pkgRojoResolvers []*rojo.RojoResolver
+	if projectType == transform.ProjectTypePackage {
+		for _, typeRoot := range compilerOptions.TypeRoots {
+			pkgRojoResolvers = append(pkgRojoResolvers, rojo.Synthetic(rojoFS, typeRoot))
+		}
+	}
+	nodeModulesPathMapping := createNodeModulesPathMapping(rojoFS, compilerOptions.TypeRoots)
 	rojoFS.DisableAndClearCache()
 	if inc != nil {
 		inc.checkRojo(rojoResolver, pkgRojoResolvers, nodeModulesPathMapping)
@@ -389,11 +438,6 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 	if LogService.Verbose {
 		LogService.Write("load rojo configs and package paths")
 		benchmarkEnd(rojoStart)
-	}
-
-	projectType := data.ProjectOptions.Type
-	if projectType == "" {
-		projectType = inferProjectType(data, rojoResolver)
 	}
 
 	if projectType != transform.ProjectTypePackage && data.RojoConfigPath == "" {
@@ -431,6 +475,7 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 				Verbose:          data.ProjectOptions.Verbose,
 				Files:            sourceFiles,
 				PrintUnchanged:   printUnchanged,
+				StripComments:    data.ProjectOptions.StripComments,
 			}
 			if inc != nil {
 				benchmarkIfVerbose("find the files for the transformers", func() {
@@ -471,6 +516,9 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 				// free what they resolved before the proxy program's checkers fill theirs (a later query, if any, creates
 				// new ones)
 				program.ReleaseCheckers()
+				if len(sourceFiles) >= 50 {
+					runtime.GC()
+				}
 			}
 		}
 	}
@@ -493,18 +541,13 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 	if inc != nil {
 		benchmarkIfVerbose("find the files to compile", func() {
 			sourceFiles, proxyFiles = inc.filesToProcess(ctx, proxyProgram, sourceFiles, proxyFiles, configDiagnostics)
+			if inc.original != nil && inc.proxy != nil && proxyProgram != program {
+				inc.proxy.CopyIdenticalSignatures(inc.original)
+			}
 		})
 		LogService.WriteLineIfVerbose(fmt.Sprintf("incremental: compiling %d/%d files", len(proxyFiles), len(allSourceFiles)))
 		inc.session.lastCompiled = len(proxyFiles)
 	}
-	var preEmit [][]*ast.Diagnostic
-	benchmarkIfVerbose(fmt.Sprintf("type check %d files", len(proxyFiles)), func() {
-		if len(proxyFiles) > 0 {
-			preEmit = getPreEmitDiagnostics(ctx, proxyProgram, proxyFiles, configDiagnostics)
-		} else {
-			diags = append(diags, FilterCompatDiagnostics(proxyProgram.GetGlobalDiagnostics(ctx))...)
-		}
-	})
 	// see compileFilesPrinting
 	needsPrintedPositions := false
 	checkPositions := func(diagnostics []*ast.Diagnostic) {
@@ -513,53 +556,57 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 		}
 	}
 	results := make([]*fileResult, len(sourceFiles))
-	for i, sourceFile := range proxyFiles {
-		proxyDiagnostics := preEmit[i]
-		original := false
-		if data.TransformersRan && hasErrors(proxyDiagnostics) {
-			// The transformed source file has diagnostics, but we want to present the original diagnostic spans.
-			// If the original file doesn't have diagnostics, the diagnostics are caused by a transformer and we display them instead.
-			sourceDiagnostics := GetPreEmitDiagnostics(ctx, program, sourceFiles[i])
-			if hasErrors(sourceDiagnostics) {
-				proxyDiagnostics = sourceDiagnostics
-				original = true
+	var checkTime, transformTime, renderTime atomic.Int64
+	phaseStart := time.Now()
+	if len(proxyFiles) > 0 {
+		globalDiagnostics := proxyProgram.GetGlobalDiagnostics(ctx)
+		benchmarkIfVerbose(fmt.Sprintf("check, transform and render %d files", len(proxyFiles)), func() {
+			checkAndTransformFiles(ctx, proxyProgram, data, configDiagnostics, globalDiagnostics, inc, &checkTime, &transformTime, &renderTime, func(c *checker.Checker, services *transform.TransformServices, mts *transform.MultiTransformState, file *ast.SourceFile) *transform.TransformState {
+				return transform.NewTransformState(
+					proxyProgram,
+					data,
+					services,
+					pathTranslator,
+					mts,
+					compilerOptions,
+					rojoResolver,
+					pkgRojoResolvers,
+					nodeModulesPathMapping,
+					runtimeLibRbxPath,
+					c,
+					projectType,
+					file,
+				)
+			}, proxyFiles, results)
+		})
+		if LogService.Verbose {
+			LogService.WriteLine(fmt.Sprintf("  of which check: %d ms, transform: %d ms, luau render: %d ms (summed over checkers; wall: %d ms)",
+				time.Duration(checkTime.Load()).Milliseconds(),
+				time.Duration(transformTime.Load()).Milliseconds(),
+				time.Duration(renderTime.Load()).Milliseconds(),
+				time.Since(phaseStart).Milliseconds()))
+		}
+		for i := range proxyFiles {
+			result := results[i]
+			proxyDiagnostics := result.proxyDiagnostics
+			original := false
+			if data.TransformersRan && hasErrors(proxyDiagnostics) {
+				// The transformed source file has diagnostics, but we want to present the original diagnostic spans.
+				// If the original file doesn't have diagnostics, the diagnostics are caused by a transformer and we display them instead.
+				sourceDiagnostics := GetPreEmitDiagnostics(ctx, program, sourceFiles[i])
+				if hasErrors(sourceDiagnostics) {
+					proxyDiagnostics = sourceDiagnostics
+					original = true
+					result.preEmitDiagnostics = append(slices.Clip(proxyDiagnostics), result.customDiagnostics...)
+				}
 			}
+			if !original {
+				checkPositions(proxyDiagnostics)
+			}
+			checkPositions(result.customDiagnostics)
 		}
-		if !original {
-			checkPositions(proxyDiagnostics)
-		}
-		customDiagnostics := getCustomPreEmitDiagnostics(data, sourceFile)
-		checkPositions(customDiagnostics)
-		results[i] = &fileResult{
-			preEmitDiagnostics: append(proxyDiagnostics, customDiagnostics...),
-		}
-	}
-
-	// transform in parallel
-	var renderTime atomic.Int64
-	transformStart := time.Now()
-	benchmarkIfVerbose(fmt.Sprintf("transform and render %d files", len(proxyFiles)), func() {
-		transformFiles(ctx, proxyProgram, &renderTime, func(c *checker.Checker, services *transform.TransformServices, mts *transform.MultiTransformState, file *ast.SourceFile) *transform.TransformState {
-			return transform.NewTransformState(
-				proxyProgram,
-				data,
-				services,
-				pathTranslator,
-				mts,
-				compilerOptions,
-				rojoResolver,
-				pkgRojoResolvers,
-				nodeModulesPathMapping,
-				runtimeLibRbxPath,
-				c,
-				projectType,
-				file,
-			)
-		}, proxyFiles, results)
-	})
-	if LogService.Verbose {
-		LogService.WriteLine(fmt.Sprintf("  of which luau render: %d ms of %d ms (summed over the checkers' goroutines)",
-			time.Duration(renderTime.Load()).Milliseconds(), time.Since(transformStart).Milliseconds()))
+	} else {
+		diags = append(diags, FilterCompatDiagnostics(proxyProgram.GetGlobalDiagnostics(ctx))...)
 	}
 
 	// replay in file order: once a file has an error, roblox-ts transforms no further files
@@ -649,21 +696,19 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 	var emittedFiles []string
 	var writeErr error
 	benchmarkIfVerbose("writing compiled files", func() {
+		type pendingWrite struct {
+			path string
+			text string
+		}
+		pending := make([]pendingWrite, 0, len(fileWriteQueue)+len(declarationWrites))
+		dirs := map[string]bool{}
 		for _, write := range fileWriteQueue {
 			outPath := pathTranslator.GetOutputPath(write.sourceFile.FileName())
 			if inc != nil && inc.unchangedOutput(write.sourceFile.FileName(), write.source) {
 				continue
 			}
-			if data.ProjectOptions.WriteOnlyChanged {
-				if existing, err := os.ReadFile(outPath); err == nil && string(existing) == write.source {
-					continue
-				}
-			}
-			if err := outputFile(outPath, []byte(write.source)); err != nil {
-				writeErr = err
-				return
-			}
-			emittedFiles = append(emittedFiles, outPath)
+			pending = append(pending, pendingWrite{path: outPath, text: write.source})
+			dirs[nodepath.Dirname(outPath)] = true
 		}
 		var declarationSources map[string]string
 		if inc != nil && inc.old != nil {
@@ -678,16 +723,42 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 			if sourceFileName, ok := declarationSources[write.fileName]; ok && inc.unchangedDeclaration(sourceFileName, write.fileName, write.text) {
 				continue
 			}
-			if data.ProjectOptions.WriteOnlyChanged {
-				if existing, err := os.ReadFile(write.fileName); err == nil && string(existing) == write.text {
-					continue
-				}
-			}
-			if err := outputFile(write.fileName, []byte(write.text)); err != nil {
+			pending = append(pending, pendingWrite{path: write.fileName, text: write.text})
+			dirs[nodepath.Dirname(write.fileName)] = true
+		}
+		for dir := range dirs {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
 				writeErr = err
 				return
 			}
-			emittedFiles = append(emittedFiles, write.fileName)
+		}
+		emitted := make([]string, len(pending))
+		errs := make([]error, len(pending))
+		writeOnlyChanged := data.ProjectOptions.WriteOnlyChanged
+		wg := core.NewWorkGroup(proxyProgram.SingleThreaded())
+		for i, w := range pending {
+			wg.Queue(func() {
+				if writeOnlyChanged {
+					if existing, err := os.ReadFile(w.path); err == nil && string(existing) == w.text {
+						return
+					}
+				}
+				if err := outputFileInExistingDir(w.path, []byte(w.text)); err != nil {
+					errs[i] = err
+					return
+				}
+				emitted[i] = w.path
+			})
+		}
+		wg.RunAndWait()
+		for i, err := range errs {
+			if err != nil {
+				writeErr = err
+				return
+			}
+			if emitted[i] != "" {
+				emittedFiles = append(emittedFiles, emitted[i])
+			}
 		}
 	})
 	if writeErr != nil {

@@ -9,6 +9,7 @@ package project
 // added parens are taken out of the printed text here.
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 
@@ -47,6 +48,11 @@ func nonNullAccessBases(root *ast.Node) []*ast.Node {
 // source had them, or a plugin made them) stay. When the two trees don't line up the text is returned
 // unchanged.
 func removeNonNullAccessParens(fileName string, transformed *ast.SourceFile, text string) string {
+	// Fast path: the printer only adds parens around NonNullExpression (`(x!).y`), so without `!)`
+	// there is nothing to remove and no need to walk transformed or re-parse text.
+	if !strings.Contains(text, "!)") {
+		return text
+	}
 	want := nonNullAccessBases(transformed.AsNode())
 	if len(want) == 0 {
 		return text
@@ -70,16 +76,16 @@ func removeNonNullAccessParens(fileName string, transformed *ast.SourceFile, tex
 	if len(removals) == 0 {
 		return text
 	}
+	slices.Sort(removals)
 	out := make([]byte, 0, len(text)-len(removals))
-	removed := make(map[int]bool, len(removals))
+	last := 0
 	for _, pos := range removals {
-		removed[pos] = true
-	}
-	for i := range len(text) {
-		if !removed[i] {
-			out = append(out, text[i])
+		if pos >= last {
+			out = append(out, text[last:pos]...)
+			last = pos + 1
 		}
 	}
+	out = append(out, text[last:]...)
 	return string(out)
 }
 

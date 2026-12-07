@@ -50,7 +50,7 @@ func ResolveConfigFileName(fs vfs.FS, cwd string, project string) string {
 
 // DefaultFS is the OS file system with the bundled libs and the TypeScript 7 compatibility rewrites.
 func DefaultFS() vfs.FS {
-	return WrapCompatFS(bundled.WrapFS(osvfs.FS()))
+	return &compatFS{FS: bundled.WrapFS(osvfs.FS()), realOS: true}
 }
 
 // LoadProgram parses the tsconfig and creates the program. It returns nil and the config errors when

@@ -1,11 +1,7 @@
 package checker
 
 import (
-	"strings"
-
 	"github.com/microsoft/typescript-go/internal/ast"
-	"github.com/microsoft/typescript-go/internal/astnav"
-	"github.com/microsoft/typescript-go/internal/scanner"
 )
 
 // Exports for goblox-ts (internal/roblox), like roblox_exports.go: a separate file only so that
@@ -27,58 +23,39 @@ func (c *Checker) EachSymbolReferenceInFile(definition *ast.Node, sourceFile *as
 	if searchContainer == nil {
 		searchContainer = sourceFile.AsNode()
 	}
-	for _, token := range robloxPossibleSymbolReferenceNodes(sourceFile, symbol.Name, searchContainer) {
-		if !ast.IsIdentifier(token) || token == definition || token.Text() != definition.Text() {
-			continue
-		}
-		referenceSymbol := c.GetSymbolAtLocation(token)
-		if referenceSymbol == symbol ||
-			c.GetShorthandAssignmentValueSymbol(token.Parent) == symbol ||
-			(ast.IsExportSpecifier(token.Parent) &&
-				c.getLocalSymbolForExportSpecifier(token.AsIdentifier(), referenceSymbol, token.Parent.AsExportSpecifier()) == symbol) {
-			if cb(token) {
-				return true
-			}
-		}
+	defText := definition.Text()
+	if defText == "" {
+		return false
 	}
-	return false
+	found := false
+	var visit ast.Visitor
+	visit = func(node *ast.Node) bool {
+		if found {
+			return true
+		}
+		if ast.IsIdentifier(node) {
+			if node != definition && node.Text() == defText {
+				referenceSymbol := c.GetSymbolAtLocation(node)
+				if referenceSymbol == symbol ||
+					c.GetShorthandAssignmentValueSymbol(node.Parent) == symbol ||
+					(ast.IsExportSpecifier(node.Parent) &&
+						c.getLocalSymbolForExportSpecifier(node.AsIdentifier(), referenceSymbol, node.Parent.AsExportSpecifier()) == symbol) {
+					if cb(node) {
+						found = true
+						return true
+					}
+				}
+			}
+			return false
+		}
+		return node.ForEachChild(visit)
+	}
+	visit(searchContainer)
+	return found
 }
 
 // IsSymbolReferencedInFileWithin is TypeScript's FindAllReferences.Core.isSymbolReferencedInFile with
 // its searchContainer argument (nil searches the whole file).
 func (c *Checker) IsSymbolReferencedInFileWithin(definition *ast.Node, sourceFile *ast.SourceFile, searchContainer *ast.Node) bool {
 	return c.EachSymbolReferenceInFile(definition, sourceFile, func(*ast.Node) bool { return true }, searchContainer)
-}
-
-// robloxPossibleSymbolReferenceNodes is getPossibleSymbolReferenceNodes with absolute positions for a
-// container that is not the source file (getPossibleSymbolReferencePositions only handles the file).
-func robloxPossibleSymbolReferenceNodes(sourceFile *ast.SourceFile, symbolName string, container *ast.Node) []*ast.Node {
-	var result []*ast.Node
-	if symbolName == "" {
-		return result
-	}
-	text := sourceFile.Text()
-	sourceLength := len(text)
-	symbolNameLength := len(symbolName)
-	endPos := container.End()
-	position := container.Pos()
-	for position <= sourceLength {
-		found := strings.Index(text[position:], symbolName)
-		if found < 0 {
-			break
-		}
-		position += found
-		if position >= endPos {
-			break
-		}
-		endPosition := position + symbolNameLength
-		if (position == 0 || !scanner.IsIdentifierPart(rune(text[position-1]))) &&
-			(endPosition == sourceLength || !scanner.IsIdentifierPart(rune(text[endPosition]))) {
-			if referenceLocation := astnav.GetTouchingPropertyName(sourceFile, position); referenceLocation != sourceFile.AsNode() {
-				result = append(result, referenceLocation)
-			}
-		}
-		position += symbolNameLength + 1
-	}
-	return result
 }

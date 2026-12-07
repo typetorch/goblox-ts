@@ -3,6 +3,8 @@ package transform
 // Port of TSTransformer/nodes/transformOptionalChain.ts.
 
 import (
+	"slices"
+
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/roblox/diagnostics"
 	"github.com/microsoft/typescript-go/internal/roblox/luau"
@@ -85,32 +87,33 @@ func createElementCallItem(node *ast.Node, expression *ast.Node) ChainItem {
 
 // flattenOptionalChain is TSTransformer/nodes/transformOptionalChain.ts flattenOptionalChain.
 func flattenOptionalChain(expression *ast.Node) ([]ChainItem, *ast.Node) {
-	var chain []ChainItem
-	unshift := func(item ChainItem) { chain = append([]ChainItem{item}, chain...) }
+	var buf [8]ChainItem
+	chain := buf[:0]
 	for {
 		if ast.IsPropertyAccessExpression(expression) {
-			unshift(createPropertyAccessItem(expression))
+			chain = append(chain, createPropertyAccessItem(expression))
 			expression = expression.Expression()
 		} else if ast.IsElementAccessExpression(expression) {
-			unshift(createElementAccessItem(expression))
+			chain = append(chain, createElementAccessItem(expression))
 			expression = expression.Expression()
 		} else if ast.IsCallExpression(expression) {
 			// this is a bit of a mess..
 			subExp := skipDownwards(expression.Expression())
 			if ast.IsPropertyAccessExpression(subExp) {
-				unshift(createPropertyCallItem(expression, subExp))
+				chain = append(chain, createPropertyCallItem(expression, subExp))
 				expression = subExp.Expression()
 			} else if ast.IsElementAccessExpression(subExp) {
-				unshift(createElementCallItem(expression, subExp))
+				chain = append(chain, createElementCallItem(expression, subExp))
 				expression = subExp.Expression()
 			} else {
-				unshift(createCallItem(expression))
+				chain = append(chain, createCallItem(expression))
 				expression = subExp
 			}
 		} else {
 			break
 		}
 	}
+	slices.Reverse(chain)
 	return chain, expression
 }
 
