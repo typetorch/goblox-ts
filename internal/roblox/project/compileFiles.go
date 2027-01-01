@@ -786,13 +786,16 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 	// The resolvers walk their directories and ask for the real path of every entry several times
 	// (Realpath opens the file on Windows). Cache those answers while the resolvers are built; the cache
 	// is dropped before the transform, so later queries and watch rebuilds see the file system as it is.
-	rojoFS := cachedvfs.From(fs)
+	walkFS := rojoWalkFS(fs)
+	rojoFS := cachedvfs.From(walkFS)
 	var rojoResolver *rojo.RojoResolver
 	if data.RojoConfigPath != "" {
 		rojoResolver = rojo.FromPath(rojoFS, data.RojoConfigPath)
 	} else {
 		rojoResolver = rojo.Synthetic(rojoFS, outDir)
 	}
+	// the walks below (type roots, node_modules) list only what they need
+	walkFS.Close()
 	defer func() { emitResult.rojoConfigFiles = rojoResolver.ConfigFiles() }()
 
 	for _, warning := range rojoResolver.GetWarnings() {

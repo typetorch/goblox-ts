@@ -21,6 +21,7 @@ import (
 	"github.com/microsoft/typescript-go/internal/outputpaths"
 	"github.com/microsoft/typescript-go/internal/roblox/diagnostics"
 	"github.com/microsoft/typescript-go/internal/roblox/nodepath"
+	"github.com/microsoft/typescript-go/internal/roblox/readahead"
 	"github.com/microsoft/typescript-go/internal/roblox/rojo"
 	"github.com/microsoft/typescript-go/internal/roblox/transform"
 	"github.com/microsoft/typescript-go/internal/tsoptions"
@@ -374,17 +375,23 @@ func collectProjectOutputs(fs vfs.FS, emitted []emittedOutput, compilerOptions *
 		addOutput(output, input)
 		outputs.assets[projectPathKey(fs, output)] = asset{input, output}
 	}
-	var walkDir func(dir string)
-	walkDir = func(dir string) {
+	skipDir := func(dir string) bool {
 		for _, root := range excluded {
 			if transform.IsPathDescendantOf(dir, root) {
-				return
+				return true
 			}
 		}
-		if base := nodepath.Basename(dir); base == "node_modules" || base == ".git" {
+		base := nodepath.Basename(dir)
+		return base == "node_modules" || base == ".git"
+	}
+	readDirs := readahead.NewReadDirs(skipDir)
+	defer readDirs.Close()
+	var walkDir func(dir string)
+	walkDir = func(dir string) {
+		if skipDir(dir) {
 			return
 		}
-		entries, err := os.ReadDir(dir)
+		entries, err := readDirs.ReadDir(dir)
 		if err != nil {
 			return
 		}
@@ -475,9 +482,10 @@ func syncProjectOutputs(fs vfs.FS, program *compiler.Program, outputs *projectOu
 		}
 	}
 
+	var readDirs *readahead.ReadDirs
 	var clean func(directory string) (empty bool, err error)
 	clean = func(directory string) (bool, error) {
-		entries, err := os.ReadDir(directory)
+		entries, err := readDirs.ReadDir(directory)
 		if err != nil {
 			return false, nil
 		}
@@ -511,7 +519,12 @@ func syncProjectOutputs(fs vfs.FS, program *compiler.Program, outputs *projectOu
 		return remaining == 0, nil
 	}
 	for _, root := range outputs.roots {
-		if _, err := clean(root); err != nil {
+		// the outputs are written: only this walk changes the folders now, and only ones it has read. One
+		// read-ahead per root, since a root can be inside another that was just cleaned.
+		readDirs = readahead.NewReadDirs(func(directory string) bool { return nodepath.Basename(directory) == ".git" })
+		_, err := clean(root)
+		readDirs.Close()
+		if err != nil {
 			return err
 		}
 	}
@@ -652,8 +665,10 @@ func build(ctx context.Context, fs vfs.FS, cwd string, tsConfigPath string, opts
 
 	// ProjectGraph.refreshRojoProjects
 	if data.RojoConfigPath != "" {
-		rojoCheckFS := cachedvfs.From(fs)
+		walkFS := rojoWalkFS(fs)
+		rojoCheckFS := cachedvfs.From(walkFS)
 		checkRojoProjectErr := checkRojoProject(rojoCheckFS, data.RojoConfigPath)
+		walkFS.Close()
 		rojoCheckFS.DisableAndClearCache()
 		if checkRojoProjectErr != nil {
 			return nil, checkRojoProjectErr

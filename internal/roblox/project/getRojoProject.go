@@ -15,6 +15,7 @@ import (
 	"github.com/microsoft/typescript-go/internal/json"
 	"github.com/microsoft/typescript-go/internal/roblox/diagnostics"
 	"github.com/microsoft/typescript-go/internal/roblox/nodepath"
+	"github.com/microsoft/typescript-go/internal/roblox/readahead"
 	"github.com/microsoft/typescript-go/internal/vfs"
 )
 
@@ -136,3 +137,10 @@ func checkRojoProject(fs vfs.FS, configPath string) error {
 type rojoProjectReadError struct{ message string }
 
 func (e *rojoProjectReadError) Error() string { return e.message }
+
+// rojoWalkFS reads ahead the folders of a Rojo project walk. The walks stop at a nested default project.
+func rojoWalkFS(fs vfs.FS) *readahead.FS {
+	return readahead.NewFS(fs, func(entries vfs.Entries) bool {
+		return slices.Contains(entries.Files, rojoDefaultProjectName) || slices.Contains(entries.Directories, rojoDefaultProjectName)
+	})
+}
