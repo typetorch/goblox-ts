@@ -2,7 +2,9 @@ package project
 
 import (
 	"bytes"
+	"fmt"
 	"maps"
+	"sync/atomic"
 	"testing"
 
 	"github.com/microsoft/typescript-go/internal/roblox/diagnostics"
@@ -11,6 +13,20 @@ import (
 	"github.com/microsoft/typescript-go/internal/vfs/cachedvfs"
 	"github.com/microsoft/typescript-go/internal/vfs/vfstest"
 )
+
+// cappedFS stops a walk that runs away (a loop) before it fills the memory.
+type cappedFS struct {
+	vfs.FS
+	listings atomic.Int64
+	limit    int64
+}
+
+func (c *cappedFS) GetAccessibleEntries(path string) vfs.Entries {
+	if c.listings.Add(1) > c.limit {
+		panic(fmt.Sprintf("more than %d listings: the walk does not end", c.limit))
+	}
+	return c.FS.GetAccessibleEntries(path)
+}
 
 // With the read-ahead, checkRojoProject reports the same first error in the same words, and the Rojo
 // resolver finds the same partitions and project files, as with plain listings one at a time.
@@ -81,21 +97,14 @@ func TestRojoWalkReadaheadSame(t *testing.T) {
 			}
 		}
 		for _, caseSensitive := range []bool{false, true} {
-			fs := vfstest.FromMap(files, caseSensitive)
-			wantErr, wantResolve := check(cachedvfs.From(fs)), ""
-			if name != "linked folder loop" {
-				// the resolver follows the loop for ever without the visited set of the next change
-				wantResolve = resolve(cachedvfs.From(fs))
-			}
+			fs := &cappedFS{FS: vfstest.FromMap(files, caseSensitive), limit: 200000}
+			wantErr, wantResolve := check(cachedvfs.From(fs)), resolve(cachedvfs.From(fs))
 			for range 20 {
 				walk := rojoWalkFS(fs)
 				gotErr := check(cachedvfs.From(walk))
 				walk.Close()
 				if gotErr != wantErr {
 					t.Fatalf("%s (case-sensitive %v): checkRojoProject\nwant %q\ngot  %q", name, caseSensitive, wantErr, gotErr)
-				}
-				if name == "linked folder loop" {
-					continue
 				}
 				walk = rojoWalkFS(fs)
 				gotResolve := resolve(cachedvfs.From(walk))
