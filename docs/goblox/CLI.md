@@ -253,11 +253,19 @@ roblox-ts warns about.
 **Errors.** A build with an error writes nothing and changes no state, so the next build compares with the same last good
 build, compiles the same files and reports the same errors until they are fixed, also in files you didn't edit.
 
-**Full builds.** Everything is compiled again when any of these changed: goblox (version, revision, executable size and
-time), the compiler options, tsconfig and what it extends, the CLI options, `package.json` and lockfiles from the
-project up to the root, the Rojo project (and `*.project.json` files copied to the output), the plugin entries,
-`typetorch.json`, `TYPETORCH_DEBUG_MACROS`. Also when the Rojo resolvers answer differently. A missing, corrupt or old
-cache file means a full build, never an error. These always compile everything: `--logTruthyChanges`,
+**Full builds.** Everything is compiled again when any of these changed: goblox (version, revision, and the
+executable's Go build ID, whose last part is a hash of the whole executable; without a build ID, a hash of the file),
+the compiler options, tsconfig and what it extends, the CLI options, `package.json` and lockfiles from the project up
+to the root, the Rojo project (and `*.project.json` files copied to the output), the plugin entries, `typetorch.json`,
+`TYPETORCH_DEBUG_MACROS`. Also when the Rojo resolvers answer differently. A missing, corrupt or old cache file means a
+full build, never an error.
+
+What counts as a change: goblox copied or installed elsewhere, or with a new date, is the same goblox. tsconfig and
+the configs it extends may change whitespace and comments; `package.json`, the Rojo project and `typetorch.json` may
+change whitespace only (their readers don't allow comments). Anything else in them is a change, also the order of
+keys, how a number or string is written, or a trailing comma; so is any edit of a file one of these can't be sure
+about (a byte order mark, non-ASCII whitespace, single quotes, an unclosed string or comment). Lockfiles and
+`*.project.json` files copied to the output count byte for byte. These always compile everything: `--logTruthyChanges`,
 `--writeTransformedFiles`, and the `removeComments` and `assumeChangesOnlyAffectDirectDependencies` compiler options.
 With `declaration`, a compiled file's `.d.ts` (and `.d.ts.map`) is emitted again with its Luau and checked like it: a
 missing or edited declaration output compiles its file again. With tsconfig `plugins`, rbxtsc reports positions in the

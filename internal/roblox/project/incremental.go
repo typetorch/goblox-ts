@@ -865,8 +865,29 @@ func incrementalKey(fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData
 	// the files are read at the end, all at once, and hashed in this order
 	var keyFiles []string
 	writeFile := func(path string) { keyFiles = append(keyFiles, path) }
+	// a file copied to the output keeps its raw text in the key
+	copied := map[string]bool{}
+	for _, a := range outputs.assets {
+		copied[projectPathKey(fs, a.input)] = true
+	}
+	// writeJSONFile writes the canonical form of a JSON file its readers parse (canonicalJSON): its whitespace,
+	// and with comments its comments, don't change the key
+	writeJSONFile := func(path string, comments bool) {
+		text, ok := fs.ReadFile(path)
+		if !ok {
+			writeString("missing "+path, "")
+			return
+		}
+		if !copied[projectPathKey(fs, path)] {
+			if canonical, ok := canonicalJSON(text, comments); ok {
+				writeString("json "+path, canonical)
+				return
+			}
+		}
+		writeString("file "+path, text)
+	}
 
-	writeString("goblox", gobloxBuildIdentity())
+	writeString("goblox", gobloxCompilerIdentity())
 	writeString("TYPETORCH_DEBUG_MACROS", os.Getenv("TYPETORCH_DEBUG_MACROS"))
 	writeString("rootDir", pathTranslator.RootDir)
 
@@ -887,17 +908,19 @@ func incrementalKey(fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData
 		return ""
 	}
 
-	writeFile(data.TsConfigPath)
+	// the TypeScript config parser skips comments too; the Rojo resolver, the plugin's $package and typetorch read
+	// plain JSON, where a comment is an error. Lockfiles stay raw: they stand for what node_modules has.
+	writeJSONFile(data.TsConfigPath, true)
 	for _, extended := range loaded.config.ExtendedSourceFiles() {
-		writeFile(extended)
+		writeJSONFile(extended, true)
 	}
 	if data.RojoConfigPath != "" {
-		writeFile(data.RojoConfigPath)
+		writeJSONFile(data.RojoConfigPath, false)
 	}
-	writeFile(nodepath.Join(data.ProjectPath, "typetorch.json"))
+	writeJSONFile(nodepath.Join(data.ProjectPath, "typetorch.json"), false)
 	// package.json and the lockfile can be above the project, in a monorepo
 	for directory := data.ProjectPath; ; {
-		writeFile(nodepath.Join(directory, "package.json"))
+		writeJSONFile(nodepath.Join(directory, "package.json"), false)
 		for _, lockfile := range packageLockfiles {
 			writeFile(nodepath.Join(directory, lockfile))
 		}
@@ -931,8 +954,19 @@ func incrementalKey(fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData
 	return hex.EncodeToString(hash.Sum(nil))
 }
 
-// gobloxBuildIdentity changes with the compiler, including a local build with the same version.
-func gobloxBuildIdentity() string {
+// gobloxCompilerIdentity is the compiler in the incremental key: the version and build settings, and the
+// content of the executable (executableIdentity), not its path or dates. A copied or re-dated goblox keeps the
+// cache; any other build of goblox, even of the same version and size, compiles everything.
+func gobloxCompilerIdentity() string {
+	identity := gobloxBuildSettings()
+	if executable := executableIdentity(); executable != "" {
+		identity += " " + executable
+	}
+	return identity
+}
+
+// gobloxBuildSettings is the version and the build settings that tell builds of goblox apart.
+func gobloxBuildSettings() string {
 	identity := core.Version()
 	if info, ok := debug.ReadBuildInfo(); ok {
 		identity += " " + info.Main.Version
@@ -944,6 +978,14 @@ func gobloxBuildIdentity() string {
 		}
 		identity += settings.String()
 	}
+	return identity
+}
+
+// gobloxBuildIdentity changes with the compiler, including a local build with the same version: the handoff
+// compares it between processes (BuildIdentity). It uses the executable's size and time, which is cheap to
+// read on every build.
+func gobloxBuildIdentity() string {
+	identity := gobloxBuildSettings()
 	if executable, err := os.Executable(); err == nil {
 		if stat, err := os.Stat(executable); err == nil {
 			identity += fmt.Sprintf(" %d %d", stat.Size(), stat.ModTime().UnixNano())
