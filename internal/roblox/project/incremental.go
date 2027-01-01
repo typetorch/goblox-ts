@@ -754,8 +754,11 @@ func (b *incrementalBuild) save(ctx context.Context, program *compiler.Program, 
 			sym.NeedsFullSource = fileNeedsFullSource(origFile)
 			sym.AffectsGlobal = incremental.AffectsGlobalScope(origFile)
 		}
+		// A d.ts computed in this build replaces the stub, and one with a diagnostic leaves none: the importers
+		// of the file then load its source. Keeping the old stub would serve the shape of the old text.
 		if exp, ok := b.newProxyExports[fileName]; ok {
 			sym.ProxyExports = exp
+			sym.ProxyDtsHash = ""
 		}
 		if dts, ok := b.newProxyDts[fileName]; ok {
 			h := incremental.ComputeHash(dts, false)
@@ -764,16 +767,18 @@ func (b *incrementalBuild) save(ctx context.Context, program *compiler.Program, 
 		}
 		if exp, ok := b.newOrigExports[fileName]; ok {
 			sym.OrigExports = exp
+			sym.OrigDtsHash = ""
 		} else if b.original != nil && proxyFile == origFile && sym.ProxyExports != nil && (b.dirtyOrigPaths == nil || !b.dirtyOrigPaths[origFile.Path()]) {
 			if sym.OrigExports == nil || b.newProxyExports[fileName] != nil {
 				sym.OrigExports = sym.ProxyExports
+				sym.OrigDtsHash = sym.ProxyDtsHash
 			}
 		}
 		if dts, ok := b.newOrigDts[fileName]; ok {
 			h := incremental.ComputeHash(dts, false)
 			sym.OrigDtsHash = h
 			dtsBlobs[h] = dts
-		} else if b.original != nil && proxyFile == origFile && sym.ProxyDtsHash != "" && (b.dirtyOrigPaths == nil || !b.dirtyOrigPaths[origFile.Path()]) {
+		} else if _, computed := b.newOrigExports[fileName]; !computed && b.original != nil && proxyFile == origFile && sym.ProxyDtsHash != "" && (b.dirtyOrigPaths == nil || !b.dirtyOrigPaths[origFile.Path()]) {
 			if sym.OrigDtsHash == "" || b.newProxyDts[fileName] != "" {
 				sym.OrigDtsHash = sym.ProxyDtsHash
 			}
@@ -915,7 +920,10 @@ func gobloxBuildIdentity() string {
 
 // The cache file: a magic line, the SHA-256 of the rest, then the JSON of incrementalCache. Anything else
 // is no cache at all.
-const incrementalCacheMagic = "goblox-incremental-1\n"
+//
+// 2: a state written before it can hold .d.ts stubs and export signatures older than their file's text
+// (mini-builds of files whose importers changed too, d.ts diagnostics), which no build of this version trusts.
+const incrementalCacheMagic = "goblox-incremental-2\n"
 
 type incrementalCache struct {
 	Key             string                      `json:"key"`
