@@ -7,6 +7,9 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/core"
@@ -91,9 +94,49 @@ func (f *DiagnosticFactory) Create(node *ast.Node, context ...any) *ast.Diagnost
 }
 
 // CreateWithRange is calling the factory with a SourceFileWithTextRange. Like roblox-ts, the length is
-// range.End (not End - Pos).
+// range.end (not end - pos), so the span usually runs past the range. See rangeDiagnosticLength.
 func (f *DiagnosticFactory) CreateWithRange(file *ast.SourceFile, textRange core.TextRange, context ...any) *ast.Diagnostic {
-	return createDiagnosticWithLocation(f.Id, f.messageText(context), f.category, file, textRange.Pos(), textRange.End())
+	length := rangeDiagnosticLength(file, textRange)
+	return createDiagnosticWithLocation(f.Id, f.messageText(context), f.category, file, textRange.Pos(), length)
+}
+
+// rangeDiagnosticLength is the byte length of roblox-ts's { start: range.pos, length: range.end } span, as
+// TypeScript prints it. roblox-ts counts in UTF-16 code units, so the span ends range.end code units after
+// range.pos. It can run past the end of the file, where TypeScript's code snippet stops, and it can end in
+// the spaces or line break after a line's text, where TypeScript's squiggle stops at that text. The span is
+// cut the same way, so typescript-go's snippet code stays within the text and prints the same.
+func rangeDiagnosticLength(file *ast.SourceFile, textRange core.TextRange) int {
+	if file == nil {
+		return textRange.End() // no text to print or to cut the span to
+	}
+	text := file.Text()
+	start := min(max(textRange.Pos(), 0), len(text))
+	units := int(core.UTF16Len(text[:min(max(textRange.End(), 0), len(text))]))
+	end := start
+	for end < len(text) && units > 0 {
+		r, size := utf8.DecodeRuneInString(text[end:])
+		n := utf16.RuneLen(r)
+		if n < 0 {
+			n = 1 // invalid UTF-8 decodes to one U+FFFD
+		}
+		if n > units {
+			break // the span ends inside a surrogate pair
+		}
+		units -= n
+		end += size
+	}
+	// the line of end, trimmed like typescript-go's diagnosticwriter trims it
+	lineStarts := file.ECMALineMap()
+	line := scanner.ComputeLineOfPosition(lineStarts, end)
+	lineStart, lineEnd := int(lineStarts[line]), len(text)
+	if line+1 < len(lineStarts) {
+		lineEnd = int(lineStarts[line+1])
+	}
+	textEnd := lineStart + len(strings.TrimRightFunc(text[lineStart:lineEnd], unicode.IsSpace))
+	if end > textEnd {
+		end = max(textEnd, start)
+	}
+	return end - start
 }
 
 // createDiagnosticWithLocation is Shared/util/createDiagnosticWithLocation.ts. The roblox-ts id is
@@ -125,7 +168,7 @@ func warningText(messages ...string) *ast.Diagnostic {
 // the code to the string " roblox-ts", which TypeScript prints as "TS roblox-ts: ". The code of a goblox
 // diagnostic holds the roblox-ts id, and diagnosticwriter would print it as "roblox-ts<id>: ".
 func WriteWithColorAndContext(output io.Writer, d *ast.Diagnostic, formatOpts *diagnosticwriter.FormattingOptions) {
-	wrapped := diagnosticwriter.WrapASTDiagnostic(d)
+	wrapped := sourceFileDiagnostic{diagnosticwriter.WrapASTDiagnostic(d)}
 	base := formatWithRelated(wrapped, nil, formatOpts)
 	text := base
 	if IsRobloxTsDiagnostic(d) {
@@ -154,6 +197,30 @@ func WriteWithColorAndContext(output io.Writer, d *ast.Diagnostic, formatOpts *d
 }
 
 const relatedMessageMark = "\x00related\x00"
+
+// sourceFileDiagnostic prints against the diagnostic's source file when it has no content mapper, so its
+// original text is its text. For a diagnostic with a Source, such as every roblox-ts diagnostic,
+// diagnosticwriter would otherwise compute the line starts of the whole file again at each File() call,
+// several times per diagnostic.
+type sourceFileDiagnostic struct {
+	*diagnosticwriter.ASTDiagnostic
+}
+
+func (d sourceFileDiagnostic) File() diagnosticwriter.FileLike {
+	if file := d.Diagnostic.File(); file != nil && file.ContentMapper() == "" {
+		return file
+	}
+	return d.ASTDiagnostic.File()
+}
+
+func (d sourceFileDiagnostic) RelatedInformation() []diagnosticwriter.Diagnostic {
+	related := d.Diagnostic.RelatedInformation()
+	result := make([]diagnosticwriter.Diagnostic, len(related))
+	for i, r := range related {
+		result[i] = sourceFileDiagnostic{diagnosticwriter.WrapASTDiagnostic(r)}
+	}
+	return result
+}
 
 // withRelated is a diagnostic with other related information.
 type withRelated struct {

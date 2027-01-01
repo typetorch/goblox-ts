@@ -2598,6 +2598,14 @@ func (node *SourceFile) DropBodyAndBinder() {
 	node.positionMap = nil
 }
 
+// DropBodyAndBinderKeepText (goblox) is DropBodyAndBinder without releasing the source text, for a file
+// that a diagnostic printed after the build points into.
+func (node *SourceFile) DropBodyAndBinderKeepText() {
+	text := node.text
+	node.DropBodyAndBinder()
+	node.text = text
+}
+
 func (node *SourceFile) Text() string {
 	return node.text
 }
