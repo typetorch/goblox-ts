@@ -566,6 +566,13 @@ func tryIncrementalMiniBuild(
 		}
 	}
 
+	// the plugins' warnings for the other files, which are as clean as their printed texts
+	savedWarnings, found := savedWarningsWithoutProgram(fs, fullCache.Files, changedSet)
+	if !found {
+		return fallback()
+	}
+	transform.DiagnosticService.AddDiagnostics(savedWarnings)
+
 	// Everything is clean and 0 other files are affected — commit outputs and patch cache!
 	LogService.WriteLineIfVerbose(fmt.Sprintf("incremental: mini-build compiled %d/%d files", len(changedProxyFiles), len(fullCache.Files)))
 	if err := copyInclude(data); err != nil {

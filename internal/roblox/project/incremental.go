@@ -10,8 +10,9 @@ package project
 // A file stops being "clean" when its text changes or when the d.ts signature of something it depends on
 // changes (internal/execute/incremental). A state is only replaced by a build that succeeded: a build with
 // errors writes nothing and commits nothing, so the next build compares with the same last good state, finds
-// the same files and reports the same errors, until they are fixed. Files with any diagnostic are not clean
-// either, so their warnings are reported by every build.
+// the same files and reports the same errors, until they are fixed. Files with any diagnostic of the compile are not
+// clean either, so their warnings are reported by every build. The plugins' warnings are saved with the file's printed
+// text instead (pluginwarnings.go).
 
 import (
 	"bytes"
@@ -124,6 +125,9 @@ type incrementalFile struct {
 	DtsMapStat fileStatMeta `json:"dtsMapStat,omitzero"`
 	// Clean is false when the file had diagnostics, which the next build has to report again
 	Clean bool `json:"clean,omitzero"`
+	// Warnings are what the plugins reported for the file when they last ran on it, reported again with its
+	// printed text
+	Warnings []savedWarning `json:"warnings,omitzero"`
 }
 
 // incrementalBuild is the work of one build.
@@ -146,7 +150,10 @@ type incrementalBuild struct {
 	original *incremental.Program
 	proxy    *incremental.Program
 	// blocked is set by a diagnostic that belongs to no compiled file, which only a full build reproduces
-	blocked         bool
+	blocked bool
+	// pluginRan are the files the plugins ran on, and pluginWarnings what they reported for them
+	pluginRan       map[string]bool
+	pluginWarnings  map[string][]savedWarning
 	rojoFingerprint string
 	rojoWarnings    []string
 	rojoConfigFiles []string
@@ -398,8 +405,18 @@ func (b *incrementalBuild) newProgram(ctx context.Context, program *compiler.Pro
 	return state
 }
 
-// pluginWork returns the files the plugins have to run on and the printed text of the others.
-func (b *incrementalBuild) pluginWork(ctx context.Context, program *compiler.Program, sourceFiles []*ast.SourceFile) ([]*ast.SourceFile, map[string]string) {
+// reset drops what an attempt of compileFilesPrinting computed, for another attempt from the same old state (which
+// the attempts only read: its programs are detached).
+func (b *incrementalBuild) reset() {
+	b.original, b.proxy, b.blocked = nil, nil, false
+	b.pluginRan, b.pluginWarnings = nil, nil
+	b.newOrigExports, b.newProxyExports, b.newOrigDts, b.newProxyDts = nil, nil, nil, nil
+	b.dirtyOrigPaths, b.precomputedInputs, b.precomputedMeta = nil, nil, nil
+}
+
+// pluginWork returns the files the plugins have to run on and the printed text of the others. printFiles are run on
+// in any case (compileFiles prints them).
+func (b *incrementalBuild) pluginWork(ctx context.Context, program *compiler.Program, sourceFiles []*ast.SourceFile, printFiles map[string]bool) ([]*ast.SourceFile, map[string]string) {
 	var old *incremental.Program
 	if b.old != nil {
 		old = b.old.original
@@ -413,7 +430,7 @@ func (b *incrementalBuild) pluginWork(ctx context.Context, program *compiler.Pro
 		if b.old != nil {
 			entry = b.old.files[file.FileName()]
 		}
-		if entry == nil || !b.original.IsClean(file) {
+		if entry == nil || !b.original.IsClean(file) || printFiles[file.FileName()] {
 			files = append(files, file)
 		} else if entry.Reprinted {
 			if printed, ok := printedTexts[file.FileName()]; ok {
@@ -640,6 +657,12 @@ func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program
 			entry.DtsStat = old.files[fileName].DtsStat
 			entry.DtsMapHash = old.files[fileName].DtsMapHash
 			entry.DtsMapStat = old.files[fileName].DtsMapStat
+			if !b.pluginRan[fileName] {
+				entry.Warnings = old.files[fileName].Warnings
+			}
+		}
+		if b.pluginRan[fileName] {
+			entry.Warnings = b.pluginWarnings[fileName]
 		}
 		state.files[fileName] = entry
 	}
@@ -692,7 +715,8 @@ func (b *incrementalBuild) commit(ctx context.Context, program *compiler.Program
 		}
 	}
 	if b.original != nil {
-		// the plugins' diagnostics block the commit, so what they ran on is clean
+		// the plugins' warnings are in the entries, and their other diagnostics block the commit, so what they ran
+		// on is clean
 		for _, file := range program.GetSourceFiles() {
 			b.original.MarkClean(file)
 		}
