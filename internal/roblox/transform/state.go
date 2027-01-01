@@ -280,6 +280,20 @@ func (s *DiagnosticCollector) TakeFileDiagnostics(file *ast.SourceFile) []*ast.D
 	return current
 }
 
+// VisitPending calls visit for each diagnostic that is neither taken nor flushed yet.
+func (s *DiagnosticCollector) VisitPending(visit func(d *ast.Diagnostic)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.diagnostics {
+		visit(d)
+	}
+	for _, ds := range s.byFile {
+		for _, d := range ds {
+			visit(d)
+		}
+	}
+}
+
 // Flush removes and returns every diagnostic: the ones without a file, then each file's, by file name.
 func (s *DiagnosticCollector) Flush() []*ast.Diagnostic {
 	s.mu.Lock()
@@ -578,8 +592,8 @@ func (s *TransformState) CreateRuntimeLibImport(sourceFile *ast.SourceFile) luau
 			rbxPath = s.RojoResolver.GetRbxPathFromFilePath(sourceOutPath)
 		}
 		if rbxPath == nil {
-			DiagnosticService.AddDiagnostic(diagnostics.Errors.NoRojoData.CreateWithRange(
-				sourceFile, sourceFile.Loc, nodepath.Relative(s.Data.ProjectPath, sourceOutPath), false,
+			DiagnosticService.AddDiagnostic(diagnostics.Errors.NoRojoData.Create(
+				sourceFile.AsNode(), nodepath.Relative(s.Data.ProjectPath, sourceOutPath), false,
 			))
 			return luau.Create(&luau.VariableDeclaration{Left: luau.Globals.TS, Right: luau.NewNone()})
 		}

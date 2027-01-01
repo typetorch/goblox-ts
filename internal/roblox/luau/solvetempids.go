@@ -40,8 +40,15 @@ func isScopeEnd(node Node) bool   { return isScopeEdge(node, false) }
 type scope struct {
 	ids     map[string]bool
 	lastTry map[string]int
-	parent  *scope
+	// next caches, per base name, the suffixes a search from start already found taken: see nextTry
+	next   map[string]nextTry
+	parent *scope
 }
+
+// nextTry records that, seen from the scope that holds it, the base name and base+separator+k for every k
+// in [start, i) are taken. ids are only ever added, so this stays true for that scope and every scope
+// inside it, and a later search from the same start can resume at i instead of retrying each suffix.
+type nextTry struct{ start, i int }
 
 func createScope(parent *scope) *scope {
 	return &scope{parent: parent}
@@ -148,16 +155,30 @@ func SolveTempIds(state *RenderState, ast ListOrNode) {
 				separator = ""
 			}
 
-			input := "_" + tempId.Name
-			i := 1
-			if s.lastTry != nil {
-				if prev, ok := s.lastTry[input]; ok {
-					i = prev
+			base := "_" + tempId.Name
+			input := base
+			start := 1
+			if prev, ok := s.lastTry[base]; ok {
+				start = prev
+			}
+			i := start
+			// skip the suffixes an earlier search in this scope or an enclosing one found taken; the loop
+			// below then tries the same names it would have reached by counting up from start
+			for p := s; p != nil; p = p.parent {
+				if n, ok := p.next[base]; ok && n.start == start {
+					input, i = base+separator+itoa(n.i-1), n.i
+					break
 				}
 			}
 			for scopeHasId(s, input) {
-				input = "_" + tempId.Name + separator + itoa(i)
+				input = base + separator + itoa(i)
 				i++
+			}
+			if i > start {
+				if s.next == nil {
+					s.next = map[string]nextTry{}
+				}
+				s.next[base] = nextTry{start, i}
 			}
 			if s.lastTry == nil {
 				s.lastTry = map[string]int{input: i}

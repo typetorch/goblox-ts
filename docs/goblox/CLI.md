@@ -150,6 +150,10 @@ compiles the files the changes can reach (see Incremental builds).
 - The GC uses the build's GOGC (400) only while a build runs. Between builds it uses Go's default (100), and the
   build's garbage is handed back to the OS once the incremental state is saved. GOGC or GOMEMLIMIT in the
   environment leave the GC settings alone.
+- `--lowMemory` (or `GOBLOX_LOW_MEMORY=1`, goblox only) checks projects of 150 or more files in waves of 200
+  with a fresh checker each, drops ASTs it no longer needs in one-shot builds, and keeps GOGC at 50, also
+  between watch builds. It sets no fixed memory limit, so peak memory scales with the project: about 270 MB for
+  a 400-file game, 1.3 GB for 4,000 files. GOGC or GOMEMLIMIT in the environment leave the GC settings alone.
 - Files whose modification time and size did not change are not read, parsed or bound again: the watcher
   keeps them between rebuilds, like `tsc -w` (gnome-game: create program 138 ms → ~47 ms per rebuild).
 - The first build uses the cache file of the last one-shot or watch build, and every build writes it, when the
@@ -224,11 +228,19 @@ ones it reuses. A missing or corrupt one prints its file again. Texts no build r
 the live ones two to one. Without `node_modules`, the texts stay in the cache file.
 
 **What is compiled.** A file is compiled again when its text changed, when the d.ts signature of something it depends on
-changed (transitively, through importers), when a global-scope file changed, when its last build reported a warning for
-it, or when its output in `out/` is missing or isn't what goblox wrote. So a comment or a function body in
+changed (transitively, through importers), when a global-scope file changed, when its last build reported a roblox-ts
+warning for it, or when its output in `out/` is missing or isn't what goblox wrote. So a comment or a function body in
 `shared/net.ts` compiles one file, not its 183 importers. There are two states: the original program decides
 which files the tsconfig `plugins` run on, because their output depends on types, and the program of the plugins' output
 decides what is checked and transformed. The other files reuse their printed text and their output.
+
+**Plugin warnings.** A warning a tsconfig plugin reports on the file it runs on is saved with that file's printed text
+and reported again, at the same position and in the same order, by every build that reuses the text (the no-change
+check and the small-edit path included). It is computed again whenever the plugins run on its file again, which is
+whenever the printed text would be: the file changed, or the d.ts signature of something it depends on changed. So
+fixing the warning, or editing a type it depends on, updates it, and a warning in one file doesn't make every build a
+full one. A plugin diagnostic that can't be saved this way (an error, a warning on another file than the one the plugin
+ran on, or one with related information) saves no state, so the next build compiles the same files again.
 
 **Nothing changed.** A `goblox build` (not watch mode) decides that nothing changed before it creates the program, so it
 doesn't read or parse anything. It compares what the last good build saved: the cache key, the tsconfig's root files, the
@@ -256,9 +268,11 @@ about (a byte order mark, non-ASCII whitespace, single quotes, an unclosed strin
 `*.project.json` files copied to the output count byte for byte. These always compile everything: `--logTruthyChanges`,
 `--writeTransformedFiles`, and the `removeComments` and `assumeChangesOnlyAffectDirectDependencies` compiler options.
 With `declaration`, a compiled file's `.d.ts` (and `.d.ts.map`) is emitted again with its Luau and checked like it: a
-missing or edited declaration output compiles its file again. With tsconfig `plugins`, a diagnostic (a warning too) in a
-file the plugins didn't print also means a full compile of that build, because rbxtsc reports positions in the printed
-text. That compile saves no state, so the next build compares with the last good one.
+missing or edited declaration output compiles its file again. With tsconfig `plugins`, rbxtsc reports positions in the
+printed text, so a roblox-ts diagnostic (a warning too) in a file the plugins didn't print makes goblox print those files
+(up to 64) and compile the same files again, still incrementally (from a new program when the first attempt dropped
+syntax trees to save memory), and that build saves its state as usual. It falls back to a full compile of that build,
+which saves no state, when more files need printing or when the file isn't one of the compiled files.
 
 **Output.** The result is byte-identical to a clean build, apart from volatile macros: `$git()`, `$compileTime()` and UUID
 user macros keep the value of the build that last compiled their file, as in rbxtsc. Delete the cache file, or use

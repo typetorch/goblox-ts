@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"runtime"
 	"runtime/debug"
@@ -51,8 +52,12 @@ type EmitResult struct {
 	// Panics maps the file name of every file whose transform panicked (an unported stub or an internal
 	// error) to the panic value and stack. Those files also get an error diagnostic.
 	Panics map[string]string
-	// needsPrintedPositions: see compileFilesPrinting
+	// needsPrintedPositions: see compileFilesPrinting. printFiles are the files of those diagnostics, nil when only
+	// printing every file will do. droppedASTs: the attempt dropped or evicted ASTs of program, so a retry needs a
+	// new one.
 	needsPrintedPositions bool
+	printFiles            map[string]bool
+	droppedASTs           bool
 	// rojoConfigFiles are the Rojo project files the resolver read (see BuildOptions.Watch)
 	rojoConfigFiles []string
 }
@@ -246,6 +251,22 @@ type astEvictor struct {
 	canDrop         func(*ast.SourceFile) bool
 	stopped         bool
 	evictedAny      bool
+	// reported holds the files a diagnostic reported so far points into. They keep their text, which
+	// printing the diagnostic's code snippet needs after the build.
+	reported map[*ast.SourceFile]bool
+}
+
+// addReported adds the files of diagnostics and of their related information to e.reported.
+func (e *astEvictor) addReported(diagnostics []*ast.Diagnostic) {
+	for _, d := range diagnostics {
+		if file := d.File(); file != nil {
+			if e.reported == nil {
+				e.reported = map[*ast.SourceFile]bool{}
+			}
+			e.reported[file] = true
+		}
+		e.addReported(d.RelatedInformation())
+	}
 }
 
 func hasReExportStatement(sf *ast.SourceFile) bool {
@@ -446,6 +467,14 @@ func (e *astEvictor) evictWave(wave []int, results []*fileResult) int {
 			return 0
 		}
 	}
+	for _, i := range wave {
+		res := results[i]
+		e.addReported(res.preEmitDiagnostics)
+		e.addReported(res.proxyDiagnostics)
+		e.addReported(res.transformDiagnostics)
+	}
+	// diagnostics reported for another file stay in the service until the end of the build
+	transform.DiagnosticService.VisitPending(func(d *ast.Diagnostic) { e.addReported([]*ast.Diagnostic{d}) })
 	var queue []int
 	for _, i := range wave {
 		if e.done[i] {
@@ -468,7 +497,11 @@ func (e *astEvictor) evictWave(wave []int, results []*fileResult) int {
 		e.sccEvicted[s] = true
 		for _, v := range e.sccMembers[s] {
 			if !e.pin[v] && (e.canDrop == nil || e.canDrop(e.files[v])) {
-				e.files[v].DropBodyAndBinder()
+				if e.reported[e.files[v]] {
+					e.files[v].DropBodyAndBinderKeepText()
+				} else {
+					e.files[v].DropBodyAndBinder()
+				}
 				e.evictedAny = true
 				evicted++
 			}
@@ -741,31 +774,73 @@ func hasErrors(ds []*ast.Diagnostic) bool {
 //
 // writes rendered Luau source to the out directory.
 func compileFiles(ctx context.Context, fs vfs.FS, program *compiler.Program, data *transform.ProjectData, pathTranslator *rojo.PathTranslator, sourceFiles []*ast.SourceFile, keepGoing bool, inc *incrementalBuild) *EmitResult {
-	result := compileFilesPrinting(ctx, fs, program, data, pathTranslator, sourceFiles, keepGoing, data.ProjectOptions.WriteTransformedFiles, inc)
-	if result.needsPrintedPositions {
-		// If the first attempt dropped ASTs from program, reload cleanly before retrying with printUnchanged=true.
+	// an attempt can drop ASTs and replace the files of sourceFiles: keep their names
+	names := make([]string, len(sourceFiles))
+	compiled := make(map[string]bool, len(sourceFiles))
+	for i, sf := range sourceFiles {
+		names[i] = sf.FileName()
+		compiled[names[i]] = true
+	}
+	reload := func() (*compiler.Program, []*ast.SourceFile) {
 		reloaded := compiler.NewProgram(compiler.ProgramOptions{
 			Config:               program.CommandLine(),
 			Host:                 program.Host(),
 			CheckSourceFilesOnly: program.CheckSourceFilesOnly(),
 		})
-		retryFiles := make([]*ast.SourceFile, 0, len(sourceFiles))
-		for _, sf := range sourceFiles {
-			if rf := reloaded.GetSourceFile(sf.FileName()); rf != nil {
-				retryFiles = append(retryFiles, rf)
+		files := make([]*ast.SourceFile, 0, len(names))
+		for _, name := range names {
+			if sf := reloaded.GetSourceFile(name); sf != nil {
+				files = append(files, sf)
 			}
 		}
-		// a clean compile that saves no state: the next build diffs from the last good one
-		result = compileFilesPrinting(ctx, fs, reloaded, data, pathTranslator, retryFiles, keepGoing, true, nil)
+		return reloaded, files
+	}
+	result := compileFilesPrinting(ctx, fs, program, data, pathTranslator, sourceFiles, keepGoing, data.ProjectOptions.WriteTransformedFiles, nil, inc)
+	// An incremental build prints just the files the diagnostics are in and compiles the same files again, from the
+	// same old state. Printing a file can only move positions in it, but the loop is bounded in case a print leads
+	// to a diagnostic in yet another file.
+	printFiles := map[string]bool{}
+	for result.needsPrintedPositions && inc != nil && result.printFiles != nil {
+		before := len(printFiles)
+		maps.Copy(printFiles, result.printFiles)
+		if len(printFiles) == before || len(printFiles) > maxPrintedForDiagnostics || !everyIn(printFiles, compiled) {
+			break
+		}
+		LogService.WriteLineIfVerbose(fmt.Sprintf("incremental: printing %d files for the positions of their diagnostics", len(printFiles)))
+		if result.droppedASTs {
+			program, sourceFiles = reload()
+			inc.program, inc.sourceFiles = program, sourceFiles
+		}
+		inc.reset()
+		result = compileFilesPrinting(ctx, fs, program, data, pathTranslator, sourceFiles, keepGoing, false, printFiles, inc)
+	}
+	if result.needsPrintedPositions {
+		// a clean compile of a new program (the attempts may have dropped ASTs) that saves no state: the next build
+		// diffs from the last good one
+		reloaded, retryFiles := reload()
+		result = compileFilesPrinting(ctx, fs, reloaded, data, pathTranslator, retryFiles, keepGoing, true, nil, nil)
 	}
 	return result
 }
 
+func everyIn(keys map[string]bool, set map[string]bool) bool {
+	for key := range keys {
+		if !set[key] {
+			return false
+		}
+	}
+	return true
+}
+
+// maxPrintedForDiagnostics is the most files compileFiles prints for their diagnostics before it prints every file.
+const maxPrintedForDiagnostics = 64
+
 // compileFilesPrinting compiles the files. rbxtsc reports a diagnostic the compile finds at its position
 // in the printed text of the file, so a diagnostic in a file that wasn't printed (printUnchanged is off
 // and no plugin changed it) can't be reported as is: the result then only has needsPrintedPositions, and
-// nothing was written. Builds without such a diagnostic, nearly all of them, don't pay for the prints.
-func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Program, data *transform.ProjectData, pathTranslator *rojo.PathTranslator, sourceFiles []*ast.SourceFile, keepGoing bool, printUnchanged bool, inc *incrementalBuild) (emitResult *EmitResult) {
+// nothing was written. Builds without such a diagnostic, nearly all of them, don't pay for the prints. printFiles are
+// printed in any case.
+func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Program, data *transform.ProjectData, pathTranslator *rojo.PathTranslator, sourceFiles []*ast.SourceFile, keepGoing bool, printUnchanged bool, printFiles map[string]bool, inc *incrementalBuild) (emitResult *EmitResult) {
 	compilerOptions := program.Options()
 
 	outDir := compilerOptions.OutDir
@@ -779,6 +854,9 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 		}
 		_, errs := PluginsForProgram(program)
 		reportPluginErrors(errs)
+		for _, file := range sourceFiles {
+			transform.DiagnosticService.AddDiagnostics(loadWarnings(file, inc.old.files[file.FileName()].Warnings))
+		}
 		return &EmitResult{Diagnostics: transform.DiagnosticService.Flush(), rojoConfigFiles: inc.old.rojoConfigFiles}
 	}
 
@@ -786,13 +864,16 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 	// The resolvers walk their directories and ask for the real path of every entry several times
 	// (Realpath opens the file on Windows). Cache those answers while the resolvers are built; the cache
 	// is dropped before the transform, so later queries and watch rebuilds see the file system as it is.
-	rojoFS := cachedvfs.From(fs)
+	walkFS := rojoWalkFS(fs)
+	rojoFS := cachedvfs.From(walkFS)
 	var rojoResolver *rojo.RojoResolver
 	if data.RojoConfigPath != "" {
 		rojoResolver = rojo.FromPath(rojoFS, data.RojoConfigPath)
 	} else {
 		rojoResolver = rojo.Synthetic(rojoFS, outDir)
 	}
+	// the walks below (type roots, node_modules) list only what they need
+	walkFS.Close()
 	defer func() { emitResult.rojoConfigFiles = rojoResolver.ConfigFiles() }()
 
 	for _, warning := range rojoResolver.GetWarnings() {
@@ -871,13 +952,27 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 				Verbose:          data.ProjectOptions.Verbose,
 				Files:            sourceFiles,
 				PrintUnchanged:   printUnchanged,
+				PrintFiles:       printFiles,
 				StripComments:    data.ProjectOptions.StripComments,
 			}
 			if inc != nil {
 				benchmarkIfVerbose("find the files for the transformers", func() {
-					pluginOptions.Files, pluginOptions.Reused = inc.pluginWork(ctx, program, sourceFiles)
+					pluginOptions.Files, pluginOptions.Reused = inc.pluginWork(ctx, program, sourceFiles, printFiles)
 				})
 				pluginOptions.ParseTransformed = inc.parseTransformed
+				inc.pluginRan = make(map[string]bool, len(pluginOptions.Files))
+				for _, file := range pluginOptions.Files {
+					inc.pluginRan[file.FileName()] = true
+				}
+				inc.pluginWarnings = map[string][]savedWarning{}
+				pluginOptions.OnFileDiagnostics = func(file *ast.SourceFile, diagnostics []*ast.Diagnostic) {
+					if saved, ok := saveWarnings(file, diagnostics); ok {
+						inc.pluginWarnings[file.FileName()] = saved
+					} else {
+						// only running the plugins on every file reproduces it
+						inc.blocked = true
+					}
+				}
 				LogService.WriteLineIfVerbose(fmt.Sprintf("incremental: transformers run on %d/%d files", len(pluginOptions.Files), len(sourceFiles)))
 			}
 			var pluginDiagnostics []*ast.Diagnostic
@@ -888,9 +983,13 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 			if len(transformed) > 0 {
 				LogService.WriteLineIfVerbose(fmt.Sprintf("%d/%d files re-printed", len(transformed), len(sourceFiles)))
 			}
-			if inc != nil && len(pluginDiagnostics) > 0 {
-				// a plugin can report on another file than the one it was given, so only a full run reproduces them
-				inc.blocked = true
+			if inc != nil && inc.old != nil {
+				// the warnings of the files whose printed text is reused
+				for _, file := range sourceFiles {
+					if entry := inc.old.files[file.FileName()]; entry != nil && !inc.pluginRan[file.FileName()] {
+						pluginDiagnostics = append(pluginDiagnostics, loadWarnings(file, entry.Warnings)...)
+					}
+				}
 			}
 			transform.DiagnosticService.AddDiagnostics(pluginDiagnostics)
 			if data.ProjectOptions.WriteTransformedFiles {
@@ -1005,9 +1104,17 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 	}
 	// see compileFilesPrinting
 	needsPrintedPositions := false
+	notPrinted := map[string]bool{}
 	checkPositions := func(diagnostics []*ast.Diagnostic) {
 		if data.TransformersRan && !printUnchanged && inFileNotPrinted(diagnostics, transformed) {
 			needsPrintedPositions = true
+			for _, d := range diagnostics {
+				if d.File() != nil {
+					if _, ok := transformed[d.File().FileName()]; !ok {
+						notPrinted[d.File().FileName()] = true
+					}
+				}
+			}
 		}
 	}
 	results := make([]*fileResult, len(sourceFiles))
@@ -1130,7 +1237,7 @@ func compileFilesPrinting(ctx context.Context, fs vfs.FS, program *compiler.Prog
 	diags = append(diags, lateDiagnostics...)
 
 	if needsPrintedPositions {
-		return &EmitResult{needsPrintedPositions: true}
+		return &EmitResult{needsPrintedPositions: true, printFiles: notPrinted, droppedASTs: droppedOriginal || evictor != nil && evictor.evictedAny}
 	}
 
 	if hasErrors(diags) && !keepGoing {

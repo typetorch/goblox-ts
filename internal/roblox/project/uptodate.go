@@ -273,6 +273,11 @@ func tryUpToDate(ctx context.Context, fs vfs.FS, loaded *loadedConfig, data *tra
 		return tryIncrementalMiniBuild(ctx, fs, loaded, data, opts, pathTranslator, outputs, cachePath, body, entries, changedInputs)
 	}
 
+	savedWarnings, found := savedWarningsWithoutProgram(fs, cache.Files, nil)
+	if !found {
+		return nil, false, nil
+	}
+
 	// compileFilesPrinting's no-change build, then the end of build
 	LogService.WriteLineIfVerbose("incremental: nothing changed, without a program")
 	session.lastCompiled = 0
@@ -286,6 +291,7 @@ func tryUpToDate(ctx context.Context, fs vfs.FS, loaded *loadedConfig, data *tra
 	}
 	_, errs := pluginsForEntries(entries)
 	reportPluginErrors(errs)
+	transform.DiagnosticService.AddDiagnostics(savedWarnings)
 	result = &EmitResult{Diagnostics: transform.DiagnosticService.Flush()}
 	if err := syncProjectOutputs(fs, nil, outputs, true); err != nil {
 		return nil, true, err

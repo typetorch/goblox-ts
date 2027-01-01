@@ -62,6 +62,8 @@ type PluginOptions struct {
 	Files []*ast.SourceFile
 	// PrintUnchanged prints and parses again the files no plugin changed too.
 	PrintUnchanged bool
+	// PrintFiles are files to print and parse again even when no plugin changed them (by file name).
+	PrintFiles map[string]bool
 	// StripComments means comments are omitted from Luau output, so unchanged files do not need
 	// reprinting just for block-comment reindentation.
 	StripComments bool
@@ -70,6 +72,9 @@ type PluginOptions struct {
 	Reused map[string]string
 	// ParseTransformed, when set, parses the printed text of a changed file (incremental builds).
 	ParseTransformed func(opts ast.SourceFileParseOptions, text string) *ast.SourceFile
+	// OnFileDiagnostics, when set, gets the diagnostics the plugins reported while they ran on each file of Files,
+	// in order, for the files that have any (incremental builds).
+	OnFileDiagnostics func(file *ast.SourceFile, diagnostics []*ast.Diagnostic)
 }
 
 // PluginResult is the outcome of RunPlugins.
@@ -152,6 +157,9 @@ func RunPluginsCollect(ctx context.Context, program *compiler.Program, plugins [
 			panic(fileResult.panicValue)
 		}
 		diagnostics = append(diagnostics, fileResult.diagnostics...)
+		if opts.OnFileDiagnostics != nil && len(fileResult.diagnostics) > 0 {
+			opts.OnFileDiagnostics(file, fileResult.diagnostics)
+		}
 		if fileResult.printed {
 			transformed[file.FileName()] = fileResult.text
 		}
@@ -330,7 +338,7 @@ func runPluginsOnFile(program *compiler.Program, c *checker.Checker, plugins []P
 	for _, plugin := range plugins {
 		transformed = plugin.TransformSourceFile(tc, transformed)
 	}
-	if transformed != file || opts.PrintUnchanged || (!opts.StripComments && !reprintKeepsBlockComments(file.Text())) {
+	if transformed != file || opts.PrintUnchanged || opts.PrintFiles[file.FileName()] || (!opts.StripComments && !reprintKeepsBlockComments(file.Text())) {
 		p := printer.NewPrinter(printer.PrinterOptions{NewLine: core.NewLineKindLF}, printer.PrintHandlers{}, emitContext)
 		result.printed = true
 		result.text = removeNonNullAccessParens(file.FileName(), transformed, p.EmitSourceFile(transformed))

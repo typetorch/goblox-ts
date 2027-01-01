@@ -40,18 +40,20 @@ func ensureTransformOrder(state *TransformState, prereqs *Prereqs, nodes []*ast.
 		expressionInfoList[i] = expressionInfo{expression, expressionPrereqs.Statements}
 	}
 	// each capture becomes a prerequisite that earlier expressions must also cross
-	suffix := NO_EFFECTS
+	// suffix is joinEffects of everything added so far, built in place: joining a fresh set for every element
+	// made long lists quadratic
+	var suffix effectsAccumulator
 	for i := len(expressionInfoList) - 1; i >= 0; i-- {
 		info := expressionInfoList[i]
 		// everything commutes with no effects, and this is every call's last argument
-		if suffix != NO_EFFECTS {
+		if suffix.used {
 			effects := getEffects(info.expression)
-			captures[i] = !effectsCommute(effects, suffix)
+			captures[i] = !suffix.commutesAfter(effects)
 			if captures[i] {
-				suffix = joinEffects(effects, suffix)
+				suffix.add(effects)
 			}
 		}
-		suffix = joinEffects(getStatementsEffects(info.prereqStatements), suffix)
+		suffix.add(getStatementsEffects(info.prereqStatements))
 	}
 	result := make([]luau.Expression, 0, len(nodes))
 	for i, info := range expressionInfoList {
