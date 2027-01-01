@@ -257,13 +257,16 @@ func tryIncrementalMiniBuild(
 	}
 
 	// Build Rojo resolvers and confirm the Rojo layout matches the cached build.
-	rojoFS := cachedvfs.From(fs)
+	walkFS := rojoWalkFS(fs)
+	rojoFS := cachedvfs.From(walkFS)
 	var rojoResolver *rojo.RojoResolver
 	if data.RojoConfigPath != "" {
 		rojoResolver = rojo.FromPath(rojoFS, data.RojoConfigPath)
 	} else {
 		rojoResolver = rojo.Synthetic(rojoFS, compilerOptions.OutDir)
 	}
+	// the walks below (type roots, node_modules) list only what they need
+	walkFS.Close()
 	projectType := data.ProjectOptions.Type
 	if projectType == "" {
 		projectType = inferProjectType(data, rojoResolver)

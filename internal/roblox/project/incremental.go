@@ -862,13 +862,9 @@ func incrementalKey(fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData
 		writeString(label, string(text))
 		return true
 	}
-	writeFile := func(path string) {
-		if text, ok := fs.ReadFile(path); ok {
-			writeString("file "+path, text)
-		} else {
-			writeString("missing "+path, "")
-		}
-	}
+	// the files are read at the end, all at once, and hashed in this order
+	var keyFiles []string
+	writeFile := func(path string) { keyFiles = append(keyFiles, path) }
 
 	writeString("goblox", gobloxBuildIdentity())
 	writeString("TYPETORCH_DEBUG_MACROS", os.Getenv("TYPETORCH_DEBUG_MACROS"))
@@ -916,6 +912,20 @@ func incrementalKey(fs vfs.FS, loaded *loadedConfig, data *transform.ProjectData
 	for _, key := range slices.Sorted(maps.Keys(outputs.assets)) {
 		if input := outputs.assets[key].input; deploymentConfigRegex.MatchString(nodepath.Basename(input)) {
 			writeFile(input)
+		}
+	}
+	texts := make([]string, len(keyFiles))
+	found := make([]bool, len(keyFiles))
+	wg := core.NewWorkGroup(false)
+	for i, path := range keyFiles {
+		wg.Queue(func() { texts[i], found[i] = fs.ReadFile(path) })
+	}
+	wg.RunAndWait()
+	for i, path := range keyFiles {
+		if found[i] {
+			writeString("file "+path, texts[i])
+		} else {
+			writeString("missing "+path, "")
 		}
 	}
 	return hex.EncodeToString(hash.Sum(nil))

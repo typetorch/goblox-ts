@@ -158,6 +158,10 @@ type RojoResolver struct {
 	IsGame               bool
 	// configFiles are the project files parseConfig read, for watch mode
 	configFiles []string
+	// linkedPlain holds the real paths of linked folders being searched, or searched without finding a
+	// project file. Linked packages link each other, so the same folder is reached over many paths (and
+	// forever when the links make a cycle); one without project files adds nothing the next time.
+	linkedPlain map[string]bool
 
 	// rbxPathCache memoizes GetRbxPathFromFilePath (file path -> RbxPath). The transform asks for the
 	// same files over and over (every import of a module, from every checker goroutine), and the
@@ -337,7 +341,7 @@ func (r *RojoResolver) parsePath(itemPath string) {
 }
 
 func (r *RojoResolver) searchDirectory(directory string, item string) {
-	// the entries follow symlinks, so nothing here needs a Realpath (which opens the file on Windows)
+	// the entries follow symlinks, so only a linked folder needs a Realpath (which opens the file on Windows)
 	entries := r.fs.GetAccessibleEntries(directory)
 
 	if slices.Contains(entries.Files, rojoDefaultName) || slices.Contains(entries.Directories, rojoDefaultName) {
@@ -358,7 +362,25 @@ func (r *RojoResolver) searchDirectory(directory string, item string) {
 
 	// folders
 	for _, child := range slices.Sorted(slices.Values(entries.Directories)) {
-		r.searchDirectory(nodepath.Join(directory, child), child)
+		childPath := nodepath.Join(directory, child)
+		if _, linked := entries.Symlinks[child]; !linked {
+			r.searchDirectory(childPath, child)
+			continue
+		}
+		real := r.fs.Realpath(childPath)
+		if r.linkedPlain[real] {
+			continue
+		}
+		if r.linkedPlain == nil {
+			r.linkedPlain = map[string]bool{}
+		}
+		r.linkedPlain[real] = true
+		configFiles := len(r.configFiles)
+		r.searchDirectory(childPath, child)
+		if len(r.configFiles) > configFiles {
+			// found project files: another path to it maps them again, under its own instance path
+			delete(r.linkedPlain, real)
+		}
 	}
 
 	if item != "" {
