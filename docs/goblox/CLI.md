@@ -150,6 +150,10 @@ compiles the files the changes can reach (see Incremental builds).
 - The GC uses the build's GOGC (400) only while a build runs. Between builds it uses Go's default (100), and the
   build's garbage is handed back to the OS once the incremental state is saved. GOGC or GOMEMLIMIT in the
   environment leave the GC settings alone.
+- `--lowMemory` (or `GOBLOX_LOW_MEMORY=1`, goblox only) checks projects of 150 or more files in waves of 200
+  with a fresh checker each, drops ASTs it no longer needs in one-shot builds, and keeps GOGC at 50, also
+  between watch builds. It sets no fixed memory limit, so peak memory scales with the project: about 270 MB for
+  a 400-file game, 1.3 GB for 4,000 files. GOGC or GOMEMLIMIT in the environment leave the GC settings alone.
 - Files whose modification time and size did not change are not read, parsed or bound again: the watcher
   keeps them between rebuilds, like `tsc -w` (gnome-game: create program 138 ms → ~47 ms per rebuild).
 - The first build uses the cache file of the last one-shot or watch build, and every build writes it, when the

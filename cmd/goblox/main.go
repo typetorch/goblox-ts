@@ -114,7 +114,7 @@ func newBuildFlags() *buildFlags {
 	f.emitFirst = flags.Bool("emitFirst", false, "in watch mode, write the files without errors and report the errors after (goblox only)")
 	f.hibernateAfter = flags.Duration("hibernateAfter", time.Hour, "watch mode: after this long without a build, drop the in-memory state until the next change, 0 = never (goblox only)")
 	f.noHandoff = flags.Bool("noHandoff", false, "build in this process, even when a `goblox -w` of the project could build it (goblox only)")
-	f.lowMemory = flags.Bool("lowMemory", false, "keep peak memory below ~400 MB via wave checker recycling and AST eviction, at higher wall time (goblox only)")
+	f.lowMemory = flags.Bool("lowMemory", false, "lower peak memory via wave checker recycling, AST eviction and GOGC 50, at higher wall time; peak memory still scales with the project, about 270 MB for a 400-file game (goblox only)")
 	flags.Usage = func() {
 		fmt.Fprintf(flags.Output(), "%s\n\nUsage: goblox [build|watch] [flags]\n       goblox check [flags]\n\nFlags:\n", versionString())
 		flags.PrintDefaults()
