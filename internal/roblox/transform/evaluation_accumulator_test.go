@@ -15,8 +15,10 @@ func TestAccumulatorEquivalence(t *testing.T) {
 	shared := []*EvaluationEffects{NO_EFFECTS, UNKNOWN_EFFECTS, MAY_THROW, READ_HEAP, WRITE_HEAP, ALLOCATION}
 	snapshot := make([]EvaluationEffects, len(shared))
 	for i, e := range shared {
-		snapshot[i] = EvaluationEffects{Reads: maps.Clone(e.Reads), Writes: maps.Clone(e.Writes),
-			ReadsHeap: e.ReadsHeap, WritesHeap: e.WritesHeap, Throws: e.Throws, Allocates: e.Allocates}
+		snapshot[i] = EvaluationEffects{
+			Reads: maps.Clone(e.Reads), Writes: maps.Clone(e.Writes),
+			ReadsHeap: e.ReadsHeap, WritesHeap: e.WritesHeap, Throws: e.Throws, Allocates: e.Allocates,
+		}
 	}
 	commuted, blocked := 0, 0
 	for seed := range 50000 {
