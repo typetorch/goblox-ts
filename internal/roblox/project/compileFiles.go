@@ -246,6 +246,22 @@ type astEvictor struct {
 	canDrop         func(*ast.SourceFile) bool
 	stopped         bool
 	evictedAny      bool
+	// reported holds the files a diagnostic reported so far points into. They keep their text, which
+	// printing the diagnostic's code snippet needs after the build.
+	reported map[*ast.SourceFile]bool
+}
+
+// addReported adds the files of diagnostics and of their related information to e.reported.
+func (e *astEvictor) addReported(diagnostics []*ast.Diagnostic) {
+	for _, d := range diagnostics {
+		if file := d.File(); file != nil {
+			if e.reported == nil {
+				e.reported = map[*ast.SourceFile]bool{}
+			}
+			e.reported[file] = true
+		}
+		e.addReported(d.RelatedInformation())
+	}
 }
 
 func hasReExportStatement(sf *ast.SourceFile) bool {
@@ -446,6 +462,14 @@ func (e *astEvictor) evictWave(wave []int, results []*fileResult) int {
 			return 0
 		}
 	}
+	for _, i := range wave {
+		res := results[i]
+		e.addReported(res.preEmitDiagnostics)
+		e.addReported(res.proxyDiagnostics)
+		e.addReported(res.transformDiagnostics)
+	}
+	// diagnostics reported for another file stay in the service until the end of the build
+	transform.DiagnosticService.VisitPending(func(d *ast.Diagnostic) { e.addReported([]*ast.Diagnostic{d}) })
 	var queue []int
 	for _, i := range wave {
 		if e.done[i] {
@@ -468,7 +492,11 @@ func (e *astEvictor) evictWave(wave []int, results []*fileResult) int {
 		e.sccEvicted[s] = true
 		for _, v := range e.sccMembers[s] {
 			if !e.pin[v] && (e.canDrop == nil || e.canDrop(e.files[v])) {
-				e.files[v].DropBodyAndBinder()
+				if e.reported[e.files[v]] {
+					e.files[v].DropBodyAndBinderKeepText()
+				} else {
+					e.files[v].DropBodyAndBinder()
+				}
 				e.evictedAny = true
 				evicted++
 			}

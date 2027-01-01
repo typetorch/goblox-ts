@@ -188,8 +188,8 @@ func getProjectImportParts(
 		sourceRbxPath = state.RojoResolver.GetRbxPathFromFilePath(sourceOutPath)
 	}
 	if sourceRbxPath == nil {
-		DiagnosticService.AddDiagnostic(diagnostics.Errors.NoRojoData.CreateWithRange(
-			sourceFile, sourceFile.Loc, nodepath.Relative(state.Data.ProjectPath, sourceOutPath), false,
+		DiagnosticService.AddDiagnostic(diagnostics.Errors.NoRojoData.Create(
+			sourceFile.AsNode(), nodepath.Relative(state.Data.ProjectPath, sourceOutPath), false,
 		))
 		return []luau.Expression{luau.NewNone()}
 	}

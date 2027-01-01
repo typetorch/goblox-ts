@@ -7,6 +7,9 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/core"
@@ -91,9 +94,46 @@ func (f *DiagnosticFactory) Create(node *ast.Node, context ...any) *ast.Diagnost
 }
 
 // CreateWithRange is calling the factory with a SourceFileWithTextRange. Like roblox-ts, the length is
-// range.End (not End - Pos).
+// range.end (not end - pos), so the span usually runs past the range. See rangeDiagnosticLength.
 func (f *DiagnosticFactory) CreateWithRange(file *ast.SourceFile, textRange core.TextRange, context ...any) *ast.Diagnostic {
-	return createDiagnosticWithLocation(f.Id, f.messageText(context), f.category, file, textRange.Pos(), textRange.End())
+	length := rangeDiagnosticLength(file, textRange)
+	return createDiagnosticWithLocation(f.Id, f.messageText(context), f.category, file, textRange.Pos(), length)
+}
+
+// rangeDiagnosticLength is the byte length of roblox-ts's { start: range.pos, length: range.end } span, as
+// TypeScript prints it. roblox-ts counts in UTF-16 code units, so the span ends range.end code units after
+// range.pos. It can run past the end of the file, where TypeScript's code snippet stops, and it can end in
+// the spaces or line break after a line's text, where TypeScript's squiggle stops at that text. The span is
+// cut the same way, so typescript-go's snippet code stays within the text and prints the same.
+func rangeDiagnosticLength(file *ast.SourceFile, textRange core.TextRange) int {
+	text := file.Text()
+	start := min(max(textRange.Pos(), 0), len(text))
+	units := int(core.UTF16Len(text[:min(max(textRange.End(), 0), len(text))]))
+	end := start
+	for end < len(text) && units > 0 {
+		r, size := utf8.DecodeRuneInString(text[end:])
+		n := utf16.RuneLen(r)
+		if n < 0 {
+			n = 1 // invalid UTF-8 decodes to one U+FFFD
+		}
+		if n > units {
+			break // the span ends inside a surrogate pair
+		}
+		units -= n
+		end += size
+	}
+	// the line of end, trimmed like typescript-go's diagnosticwriter trims it
+	lineStarts := file.ECMALineMap()
+	line := scanner.ComputeLineOfPosition(lineStarts, end)
+	lineStart, lineEnd := int(lineStarts[line]), len(text)
+	if line+1 < len(lineStarts) {
+		lineEnd = int(lineStarts[line+1])
+	}
+	textEnd := lineStart + len(strings.TrimRightFunc(text[lineStart:lineEnd], unicode.IsSpace))
+	if end > textEnd {
+		end = max(textEnd, start)
+	}
+	return end - start
 }
 
 // createDiagnosticWithLocation is Shared/util/createDiagnosticWithLocation.ts. The roblox-ts id is

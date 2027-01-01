@@ -1,0 +1,173 @@
+{
+ "source": "rbxtsc from roblox-ts 3.0.0 (TypeScript 5.9.3) on Windows: `rbxtsc build -p <project>` run in <project>, stdout unchanged",
+ "project": {
+  "name": "rt",
+  "tree": {
+   "$className": "Model",
+   "shared": {
+    "$path": "out/shared"
+   },
+   "include": {
+    "$path": "include",
+    "node_modules": {
+     "$className": "Folder",
+     "@rbxts": {
+      "$path": "node_modules/@rbxts"
+     }
+    }
+   }
+  }
+ },
+ "tsconfig": {
+  "include": [
+   "src"
+  ],
+  "compilerOptions": {
+   "allowSyntheticDefaultImports": true,
+   "downlevelIteration": true,
+   "module": "commonjs",
+   "moduleResolution": "Node",
+   "noLib": true,
+   "resolveJsonModule": true,
+   "forceConsistentCasingInFileNames": true,
+   "moduleDetection": "force",
+   "strict": true,
+   "target": "ESNext",
+   "typeRoots": [
+    "node_modules/@rbxts"
+   ],
+   "rootDir": "src",
+   "outDir": "out"
+  }
+ },
+ "cases": {
+  "first_line": {
+   "files": {
+    "src/shared/a.ts": "// @ts-ignore\nconst e: number = 1;\nexport {};\n",
+    "src/shared/b.ts": "export const other = 2;\n"
+   },
+   "rbxtsc": "\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m1\u001b[0m // @ts-ignore\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~\u001b[0m\r\n\r\n"
+  },
+  "crash_repro": {
+   "files": {
+    "src/shared/a.ts": "export const x = 1 as number;\n// @ts-ignore\nconst e: number = 1;\n",
+    "src/shared/b.ts": "export const other = 2;\n"
+   },
+   "rbxtsc": "\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m2\u001b[0m // @ts-ignore\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m3\u001b[0m const e: number = 1;\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m4\u001b[0m \r\n\u001b[7m \u001b[0m \u001b[91m\u001b[0m\r\n\r\n"
+  },
+  "last_line_no_newline": {
+   "files": {
+    "src/shared/a.ts": "export const x = 1;\nconst y = 2;\n// @ts-ignore",
+    "src/shared/b.ts": "export const other = 2;\n"
+   },
+   "rbxtsc": "\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m3\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m3\u001b[0m // @ts-ignore\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~\u001b[0m\r\n\r\n"
+  },
+  "middle_multiline": {
+   "files": {
+    "src/shared/a.ts": "export const p0 = 0;\nexport const p1 = 1;\nexport const p2 = 2;\nexport const p3 = 3;\nexport const p4 = 4;\nexport const p5 = 5;\nexport const p6 = 6;\nexport const p7 = 7;\nexport const p8 = 8;\nexport const p9 = 9;\nexport const p10 = 10;\nexport const p11 = 11;\nexport const p12 = 12;\nexport const p13 = 13// @ts-ignore\nconst e: number = 1;\nexport const v0 = 0;\nexport const v1 = 1;\nexport const v2 = 2;\nexport const v3 = 3;\nexport const v4 = 4;\nexport const v5 = 5;\nexport const v6 = 6;\nexport const v7 = 7;\nexport const v8 = 8;\nexport const v9 = 9;\nexport const v10 = 10;\nexport const v11 = 11;\nexport const v12 = 12;\nexport const v13 = 13;\nexport const v14 = 14;\nexport const v15 = 15;\nexport const v16 = 16;\nexport const v17 = 17;\nexport const v18 = 18;\nexport const v19 = 19;\nexport const w0 = 0;\nexport const w1 = 1;\nexport const w2 = 2;\nexport const w3 = 3;\nexport const w4 = 4;\nexport const w5 = 5;\nexport const w6 = 6;\nexport const w7 = 7;\nexport const w8 = 8;\nexport const w9 = 9;\nexport const w10 = 10;\nexport const w11 = 11;\nexport const w12 = 12;\nexport const w13 = 13;\nexport const w14 = 14;\nexport const w15 = 15;\nexport const w16 = 16;\nexport const w17 = 17;\nexport const w18 = 18;\nexport const w19 = 19;\n",
+    "src/shared/b.ts": "export const other = 2;\n"
+   },
+   "rbxtsc": "\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m14\u001b[0m:\u001b[93m22\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m 14\u001b[0m export const p13 = 13// @ts-ignore\r\n\u001b[7m   \u001b[0m \u001b[91m                     ~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m 15\u001b[0m const e: number = 1;\r\n\u001b[7m   \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m...\u001b[0m \r\n\u001b[7m 27\u001b[0m export const v11 = 11;\r\n\u001b[7m   \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m 28\u001b[0m export const v12 = 12;\r\n\u001b[7m   \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\r\n"
+  },
+  "past_middle_eof": {
+   "files": {
+    "src/shared/a.ts": "export const v0 = 0;\nexport const v1 = 1;\nexport const v2 = 2;\nexport const v3 = 3;\nexport const v4 = 4;\nexport const v5 = 5;\nexport const v6 = 6;\nexport const v7 = 7;\nexport const v8 = 8;\nexport const v9 = 9;\nexport const v10 = 10;\nexport const v11 = 11;\nexport const v12 = 12;\nexport const v13 = 13;\nexport const v14 = 14;\nexport const v15 = 15;\nexport const v16 = 16;\nexport const v17 = 17;\nexport const v18 = 18;\nexport const v19 = 19;\n\n// @ts-expect-error\nconst e: number = 'x' as never;\nexport const z = 3;\n",
+    "src/shared/b.ts": "export const other = 2;\n"
+   },
+   "rbxtsc": "\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m22\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS2578: \u001b[0mUnused '@ts-expect-error' directive.\r\n\r\n\u001b[7m22\u001b[0m // @ts-expect-error\r\n\u001b[7m  \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\r\n\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m22\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m22\u001b[0m // @ts-expect-error\r\n\u001b[7m  \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m23\u001b[0m const e: number = 'x' as never;\r\n\u001b[7m  \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m24\u001b[0m export const z = 3;\r\n\u001b[7m  \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m25\u001b[0m \r\n\u001b[7m  \u001b[0m \u001b[91m\u001b[0m\r\n\r\n"
+  },
+  "crlf": {
+   "files": {
+    "src/shared/a.ts": "export const x = 1 as number;\r\n// @ts-ignore\r\nconst e: number = 1;\r\n",
+    "src/shared/b.ts": "export const other = 2;\n"
+   },
+   "rbxtsc": "\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m2\u001b[0m // @ts-ignore\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m3\u001b[0m const e: number = 1;\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m4\u001b[0m \r\n\u001b[7m \u001b[0m \u001b[91m\u001b[0m\r\n\r\n"
+  },
+  "crlf_long": {
+   "files": {
+    "src/shared/a.ts": "export const x = 1 as number;\r\n// @ts-ignore\r\nconst e: number = 1;\r\nexport const v0 = 0;\r\nexport const v1 = 1;\r\nexport const v2 = 2;\r\nexport const v3 = 3;\r\nexport const v4 = 4;\r\nexport const v5 = 5;\r\nexport const v6 = 6;\r\nexport const v7 = 7;\r\nexport const v8 = 8;\r\nexport const v9 = 9;\r\nexport const v10 = 10;\r\nexport const v11 = 11;\r\nexport const v12 = 12;\r\nexport const v13 = 13;\r\nexport const v14 = 14;\r\nexport const v15 = 15;\r\nexport const v16 = 16;\r\nexport const v17 = 17;\r\nexport const v18 = 18;\r\nexport const v19 = 19;\r\n",
+    "src/shared/b.ts": "export const other = 2;\n"
+   },
+   "rbxtsc": "\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m2\u001b[0m // @ts-ignore\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m3\u001b[0m const e: number = 1;\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m4\u001b[0m export const v0 = 0;\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~\u001b[0m\r\n\r\n"
+  },
+  "non_ascii": {
+   "files": {
+    "src/shared/a.ts": "export const s = \"\u00e9\ud83d\ude00 w\u00f6rld\";\n// @ts-ignore\nconst e: number = 1;\nexport const v0 = 0;\nexport const v1 = 1;\nexport const v2 = 2;\nexport const v3 = 3;\nexport const v4 = 4;\nexport const v5 = 5;\nexport const v6 = 6;\nexport const v7 = 7;\nexport const v8 = 8;\nexport const v9 = 9;\nexport const v10 = 10;\nexport const v11 = 11;\nexport const v12 = 12;\nexport const v13 = 13;\nexport const v14 = 14;\nexport const v15 = 15;\nexport const v16 = 16;\nexport const v17 = 17;\nexport const v18 = 18;\nexport const v19 = 19;\n",
+    "src/shared/b.ts": "export const other = 2;\n"
+   },
+   "rbxtsc": "\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m2\u001b[0m // @ts-ignore\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m3\u001b[0m const e: number = 1;\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m4\u001b[0m export const v0 = 0;\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~\u001b[0m\r\n\r\n"
+  },
+  "non_ascii_eof": {
+   "files": {
+    "src/shared/a.ts": "export const s = \"\u00e9\ud83d\ude00 w\u00f6rld \u4e16\u754c\";\n// @ts-ignore\nconst e: number = 1;\n",
+    "src/shared/b.ts": "export const other = 2;\n"
+   },
+   "rbxtsc": "\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m2\u001b[0m // @ts-ignore\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m3\u001b[0m const e: number = 1;\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m4\u001b[0m \r\n\u001b[7m \u001b[0m \u001b[91m\u001b[0m\r\n\r\n"
+  },
+  "several": {
+   "files": {
+    "src/shared/a.ts": "// @ts-nocheck\nexport const a = 1;\n// @ts-ignore\nconst e: number = 1;\n/* pad */ export const q = 1;\n// @ts-expect-error\nconst f: number = 'x' as never;\nexport const v0 = 0;\nexport const v1 = 1;\nexport const v2 = 2;\nexport const v3 = 3;\nexport const v4 = 4;\nexport const v5 = 5;\nexport const v6 = 6;\nexport const v7 = 7;\nexport const v8 = 8;\nexport cons",
+    "src/shared/b.ts": "export const other = 2;\n"
+   },
+   "rbxtsc": "\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m1\u001b[0m // @ts-nocheck\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~~\u001b[0m\r\n\r\n\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m3\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m3\u001b[0m // @ts-ignore\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m4\u001b[0m const e: number = 1;\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m5\u001b[0m /* pad */ export const q = 1;\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~\u001b[0m\r\n\r\n\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m6\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m  6\u001b[0m // @ts-expect-error\r\n\u001b[7m   \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m  7\u001b[0m const f: number = 'x' as never;\r\n\u001b[7m   \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m...\u001b[0m \r\n\u001b[7m 10\u001b[0m export const v2 = 2;\r\n\u001b[7m   \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m 11\u001b[0m export const v3 = 3;\r\n\u001b[7m   \u001b[0m \u001b[91m~~~~\u001b[0m\r\n\r\n\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m17\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS1128: \u001b[0mDeclaration or statement expected.\r\n\r\n\u001b[7m17\u001b[0m export cons\r\n\u001b[7m  \u001b[0m \u001b[91m~~~~~~\u001b[0m\r\n\r\n"
+  },
+  "trailing_ws": {
+   "files": {
+    "src/shared/a.ts": "export const a = 1;\n// @ts-ignore\nconst e = 1;            \nexport const z = 2;\n",
+    "src/shared/b.ts": "export const other = 2;\n"
+   },
+   "rbxtsc": "\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m2\u001b[0m // @ts-ignore\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m3\u001b[0m const e = 1;\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~\u001b[0m\r\n\r\n"
+  },
+  "crlf_mid": {
+   "files": {
+    "src/shared/a.ts": "export const a = 1;\r\n// @ts-ignore\r\nconst e = 1234567;\r\nexport const z = 2;\r\n",
+    "src/shared/b.ts": "export const other = 2;\n"
+   },
+   "rbxtsc": "\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m2\u001b[0m // @ts-ignore\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m3\u001b[0m const e = 1234567;\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\r\n"
+  },
+  "only_directive": {
+   "files": {
+    "src/shared/a.ts": "// @ts-ignore",
+    "src/shared/b.ts": "export const other = 2;\n"
+   },
+   "rbxtsc": "\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m1\u001b[0m // @ts-ignore\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~\u001b[0m\r\n\r\n"
+  },
+  "nocheck_only": {
+   "files": {
+    "src/shared/a.ts": "// @ts-nocheck\n",
+    "src/shared/b.ts": "export const other = 2;\n"
+   },
+   "rbxtsc": "\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m1\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m1\u001b[0m // @ts-nocheck\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~~\u001b[0m\r\n\r\n"
+  },
+  "tabs": {
+   "files": {
+    "src/shared/a.ts": "export const x = 1;\n\t// @ts-ignore\n\tconst e: number = 1;\n\t\texport const y = 2;\n",
+    "src/shared/b.ts": "export const other = 2;\n"
+   },
+   "rbxtsc": "\u001b[96msrc/shared/a.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m2\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m2\u001b[0m  // @ts-ignore\r\n\u001b[7m \u001b[0m \u001b[91m ~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m3\u001b[0m  const e: number = 1;\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\r\n"
+  },
+  "empty_plus_directive": {
+   "files": {
+    "src/shared/a.ts": "",
+    "src/shared/b.ts": "export const x = 1;\n// @ts-ignore\nconst e: number = 1;\n"
+   },
+   "rbxtsc": "\u001b[96msrc/shared/b.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mUsage of `@ts-ignore`, `@ts-expect-error`, and `@ts-nocheck` are not supported!\nroblox-ts needs type and symbol info to compile correctly.\nSuggestion: Consider using type assertions or `declare` statements.\r\n\r\n\u001b[7m2\u001b[0m // @ts-ignore\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m3\u001b[0m const e: number = 1;\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\r\n"
+  },
+  "norojo_sourcefile": {
+   "files": {
+    "src/shared/a.ts": "export const a = 1;\n",
+    "src/shared/b.ts": "export const other = 2;\n",
+    "src/unmapped/c.ts": "\n\n// lead comment\nimport { other } from \"../shared/b\";\nprint(other);\nexport const more = [\n\t1,\n\t2,\n];\n"
+   },
+   "rbxtsc": "\u001b[96msrc/unmapped/c.ts\u001b[0m:\u001b[93m4\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mCould not find Rojo data. There is no $path in your Rojo config that covers out\\unmapped\\c.luau\r\n\r\n\u001b[7m  4\u001b[0m import { other } from \"../shared/b\";\r\n\u001b[7m   \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m  5\u001b[0m print(other);\r\n\u001b[7m   \u001b[0m \u001b[91m~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m...\u001b[0m \r\n\u001b[7m  9\u001b[0m ];\r\n\u001b[7m   \u001b[0m \u001b[91m~~\u001b[0m\r\n\u001b[7m 10\u001b[0m \r\n\u001b[7m   \u001b[0m \u001b[91m\u001b[0m\r\n\r\n"
+  },
+  "norojo_runtime": {
+   "files": {
+    "src/shared/a.ts": "export const a = 1;\n",
+    "src/shared/b.ts": "export const other = 2;\n",
+    "src/unmapped/d.ts": "/** doc */\nexport async function f() {\n\treturn 1;\n}\n"
+   },
+   "rbxtsc": "\u001b[96msrc/unmapped/d.ts\u001b[0m:\u001b[93m2\u001b[0m:\u001b[93m1\u001b[0m - \u001b[91merror\u001b[0m\u001b[90m TS roblox-ts: \u001b[0mCould not find Rojo data. There is no $path in your Rojo config that covers out\\unmapped\\d.luau\r\n\r\n\u001b[7m2\u001b[0m export async function f() {\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~~~~~~~~~~~~~~~~~~\u001b[0m\r\n\u001b[7m3\u001b[0m  return 1;\r\n\u001b[7m \u001b[0m \u001b[91m~~~~~~~~~~\u001b[0m\r\n\u001b[7m4\u001b[0m }\r\n\u001b[7m \u001b[0m \u001b[91m~\u001b[0m\r\n\u001b[7m5\u001b[0m \r\n\u001b[7m \u001b[0m \u001b[91m\u001b[0m\r\n\r\n"
+  }
+ }
+}
