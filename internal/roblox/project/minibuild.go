@@ -155,6 +155,43 @@ func printedBlobsValid(blobDir string, files map[string]*incrementalFile, change
 	return !invalid.Load()
 }
 
+// shapeChangeLeavesMiniBuild reports whether a changed file's new exports, as another changed file that imports it
+// sees them, can reach a file the mini-build does not compile. A d.ts names the types it takes from other modules
+// (import types, imported names, re-exports) instead of copying them, so a changed importer's export signature can
+// stay the same while what its own importers see changes. Changes pass through changed importers; one that reaches
+// an unchanged importer takes the full build, which rechecks the files that reference the files that reference a
+// file whose shape changed, as tsc does.
+func shapeChangeLeavesMiniBuild(changed []string, directImporters map[string][]string, changedImporters map[string][]string, oldExports func(string) *fileExportSig, newExports map[string]*fileExportSig, newImports map[string]map[string]*fileImportUsage) bool {
+	reached := map[string]bool{}
+	var queue []string
+	for _, f := range changed {
+		newSig, ok := newExports[f]
+		if !ok {
+			continue
+		}
+		for _, importer := range changedImporters[f] {
+			if !reached[importer] && isDependentAffectedByExportDiff(oldExports(f), newSig, newImports[importer][f]) {
+				reached[importer] = true
+				queue = append(queue, importer)
+			}
+		}
+	}
+	for len(queue) > 0 {
+		f := queue[0]
+		queue = queue[1:]
+		if len(directImporters[f]) > 0 {
+			return true
+		}
+		for _, importer := range changedImporters[f] {
+			if !reached[importer] {
+				reached[importer] = true
+				queue = append(queue, importer)
+			}
+		}
+	}
+	return false
+}
+
 func computeRojoFingerprint(rojoResolver *rojo.RojoResolver, pkgRojoResolvers []*rojo.RojoResolver, nodeModulesPathMapping map[string]string) string {
 	hash := sha256.New()
 	rojoResolver.WriteFingerprint(hash)
@@ -329,17 +366,36 @@ func tryIncrementalMiniBuild(
 		return nil, false, nil
 	}
 
-	// Build reverse-importer index for just the changed files (O(total files), < 0.2 ms).
+	// Build reverse-importer index for just the changed files (O(total files), < 0.2 ms): the unchanged
+	// importers, whose view of the changed file's exports must stay the same, and the changed ones, compiled here.
 	directImporters := make(map[string][]string, len(changed))
+	changedImporters := make(map[string][]string, len(changed))
 	for otherFile, otherSym := range fullCache.Symbols {
-		if changedSet[otherFile] || otherSym == nil || len(otherSym.Imports) == 0 {
+		if otherSym == nil {
+			continue
+		}
+		imports := otherSym.Imports
+		if changedSet[otherFile] {
+			imports = newImports[otherFile]
+		}
+		if len(imports) == 0 {
 			continue
 		}
 		for _, f := range changed {
-			if otherSym.Imports[f] != nil {
+			if f == otherFile || imports[f] == nil {
+				continue
+			}
+			if changedSet[otherFile] {
+				changedImporters[f] = append(changedImporters[f], otherFile)
+			} else {
 				directImporters[f] = append(directImporters[f], otherFile)
 			}
 		}
+	}
+	// A changed file's signature, export signature and .d.ts stub are computed whenever any file imports it,
+	// changed or not: the next build serves the stub to its importers and compares with the export signature.
+	hasImporters := func(f string) bool {
+		return len(directImporters[f]) > 0 || len(changedImporters[f]) > 0
 	}
 
 	newLine := compilerOptions.NewLine.GetNewLineCharacter()
@@ -367,7 +423,7 @@ func tryIncrementalMiniBuild(
 		sigWriter := printer.NewTextWriter(newLine, 0)
 		for _, sf := range changedOrigFiles {
 			f := sf.FileName()
-			if len(directImporters[f]) == 0 {
+			if !hasImporters(f) {
 				continue
 			}
 			c, done := origMini.GetTypeCheckerForFileExclusive(ctx, sf)
@@ -389,6 +445,9 @@ func tryIncrementalMiniBuild(
 			if !hasDiag && dtsText != "" {
 				newOrigDts[f] = dtsText
 			}
+		}
+		if shapeChangeLeavesMiniBuild(changed, directImporters, changedImporters, func(f string) *fileExportSig { return fullCache.Symbols[f].OrigExports }, newOrigExports, newImports) {
+			return fallback()
 		}
 		if len(newPrinted) > 0 || origHost.proxyDiffers.Load() {
 			origMini.ReleaseCheckers()
@@ -470,7 +529,7 @@ func tryIncrementalMiniBuild(
 	sigWriter := printer.NewTextWriter(newLine, 0)
 	for _, sf := range changedProxyFiles {
 		f := sf.FileName()
-		if len(directImporters[f]) == 0 {
+		if !hasImporters(f) {
 			continue
 		}
 		c, done := proxyMini.GetTypeCheckerForFileExclusive(ctx, sf)
@@ -492,6 +551,9 @@ func tryIncrementalMiniBuild(
 		if !hasDiag && dtsText != "" {
 			newProxyDts[f] = dtsText
 		}
+	}
+	if shapeChangeLeavesMiniBuild(changed, directImporters, changedImporters, func(f string) *fileExportSig { return fullCache.Symbols[f].ProxyExports }, newProxyExports, newImports) {
+		return fallback()
 	}
 
 	// Emit declarations for changed files if declaration emit is enabled.
@@ -615,6 +677,10 @@ func tryIncrementalMiniBuild(
 		sym.Imports = newImports[f]
 		sym.NeedsFullSource = fileNeedsFullSource(sf)
 		sym.AffectsGlobal = false
+		// What this build did not compute for the new text is dropped, never kept from the old text: a file
+		// nothing imports has no export signature or stub until a build that gives it an importer (always a full
+		// one) computes them, and a d.ts with a diagnostic has no stub, so its importers load the source.
+		sym.OrigExports, sym.ProxyExports, sym.OrigDtsHash, sym.ProxyDtsHash = nil, nil, "", ""
 		if exp, ok := newOrigExports[f]; ok {
 			sym.OrigExports = exp
 		}
