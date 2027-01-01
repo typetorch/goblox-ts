@@ -136,12 +136,70 @@ func isSyntacticallyPrimitive(node *ast.Node) bool {
 	return false
 }
 
+// isDataLiteral is whether the type transformExpression would ask for (state.GetType: the type of the outermost
+// wrapper around node) is the own type of an object or array literal: an object, array or tuple type, which
+// is neither primitive nor callable, so validateMethodExpression and markPrimitiveValue would do nothing.
+// Asking for it is not cheap: the checker checks the whole literal again, at every level of nesting.
+//
+// The wrappers between the literal and that outermost one must keep its type: parentheses, `!`, `satisfies`
+// and `as const`. Another `as` or `<T>` can assert any type, callable ones included. An object spread of a
+// generic value can make the literal's type that value's type (`{ ...t }` is `T`), so such literals only
+// count outside generic functions and classes, where no expression has a type parameter in its type.
+func isDataLiteral(node *ast.Node) bool {
+	inner := skipDownwards(node)
+	switch inner.Kind {
+	case ast.KindArrayLiteralExpression:
+	case ast.KindObjectLiteralExpression:
+		if hasSpreadAssignment(inner) && isInGenericScope(inner) {
+			return false
+		}
+	default:
+		return false
+	}
+	for outer := skipUpwards(node); inner != outer; inner = inner.Parent {
+		switch parent := inner.Parent; parent.Kind {
+		case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression:
+		default:
+			if !ast.IsConstAssertion(parent) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func hasSpreadAssignment(objectLiteral *ast.Node) bool {
+	for _, property := range objectLiteral.AsObjectLiteralExpression().Properties.Nodes {
+		if ast.IsSpreadAssignment(property) {
+			return true
+		}
+	}
+	return false
+}
+
+// isInGenericScope is whether an enclosing declaration has type parameters, or is a class (whose `this`
+// type is a type parameter).
+func isInGenericScope(node *ast.Node) bool {
+	for p := node.Parent; p != nil; p = p.Parent {
+		if ast.IsClassLike(p) {
+			return true
+		}
+		if f := p.FunctionLikeData(); f != nil && f.TypeParameters != nil && len(f.TypeParameters.Nodes) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func transformExpression(state *TransformState, prereqs *Prereqs, node *ast.Node) luau.Expression {
 	transformer := expressionTransformerByKind[node.Kind]
 	if transformer != nil {
 		expression := transformer(state, prereqs, node)
 		if isSyntacticallyPrimitive(node) {
 			markPrimitiveValue(expression)
+			return expression
+		}
+		if isDataLiteral(node) {
 			return expression
 		}
 		t := state.GetType(node)
