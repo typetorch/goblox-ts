@@ -106,6 +106,9 @@ func (f *DiagnosticFactory) CreateWithRange(file *ast.SourceFile, textRange core
 // the spaces or line break after a line's text, where TypeScript's squiggle stops at that text. The span is
 // cut the same way, so typescript-go's snippet code stays within the text and prints the same.
 func rangeDiagnosticLength(file *ast.SourceFile, textRange core.TextRange) int {
+	if file == nil {
+		return textRange.End() // no text to print or to cut the span to
+	}
 	text := file.Text()
 	start := min(max(textRange.Pos(), 0), len(text))
 	units := int(core.UTF16Len(text[:min(max(textRange.End(), 0), len(text))]))
