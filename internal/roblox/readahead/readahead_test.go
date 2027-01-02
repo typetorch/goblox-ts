@@ -52,12 +52,12 @@ func walk(fs vfs.FS, roots []string) string {
 			fmt.Fprintf(&b, "file %s %v\n", directory, fs.FileExists(directory))
 			return
 		}
-		real := fs.Realpath(directory)
-		fmt.Fprintf(&b, "real %s %s\n", directory, real)
-		if visited[real] {
+		realPath := fs.Realpath(directory)
+		fmt.Fprintf(&b, "real %s %s\n", directory, realPath)
+		if visited[realPath] {
 			return
 		}
-		visited[real] = true
+		visited[realPath] = true
 		entries := fs.GetAccessibleEntries(directory)
 		fmt.Fprintf(&b, "list %s %q %q\n", directory, entries.Files, entries.Directories)
 		if slices.Contains(entries.Files, "stop") {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	iofs "io/fs"
+	"maps"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -55,10 +56,7 @@ func linkedPackages(n int) map[string]any {
 // materialize replaces every link by a real copy of what it points to, as the resolver without the
 // visited set saw the tree (only for links without a cycle).
 func materialize(files map[string]any) map[string]any {
-	out := map[string]any{}
-	for path, value := range files {
-		out[path] = value
-	}
+	out := maps.Clone(files)
 	for {
 		var link, target string
 		for path, value := range out {

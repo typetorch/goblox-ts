@@ -87,24 +87,24 @@ func (f *FS) Realpath(path string) string {
 		f.mu.Unlock()
 		return f.FS.Realpath(path)
 	}
-	real, ok := f.real[path]
+	realPath, ok := f.real[path]
 	f.mu.Unlock()
 	if ok {
-		return real
+		return realPath
 	}
 	if entries, name, listed := f.listedIn(path); listed && entries.Symlinks != nil &&
 		(slices.Contains(entries.Directories, name) || slices.Contains(entries.Files, name)) {
 		if _, isLink := entries.Symlinks[name]; !isLink {
-			real = nodepath.Join(f.Realpath(nodepath.Dirname(path)), name)
+			realPath = nodepath.Join(f.Realpath(nodepath.Dirname(path)), name)
 		}
 	}
-	if real == "" {
-		real = f.FS.Realpath(path)
+	if realPath == "" {
+		realPath = f.FS.Realpath(path)
 	}
 	f.mu.Lock()
 	if f.real != nil {
-		f.real[path] = real
+		f.real[path] = realPath
 	}
 	f.mu.Unlock()
-	return real
+	return realPath
 }

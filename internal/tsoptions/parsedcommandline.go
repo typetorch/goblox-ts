@@ -331,10 +331,9 @@ func (p *ParsedCommandLine) WithFileNamesAndCheckers(fileNames []string, checker
 	parsedConfig := *p.ParsedConfig
 	parsedConfig.FileNames = fileNames
 	if checkers > 0 && parsedConfig.CompilerOptions != nil {
-		opts := *parsedConfig.CompilerOptions
-		c := checkers
-		opts.Checkers = &c
-		parsedConfig.CompilerOptions = &opts
+		opts := parsedConfig.CompilerOptions.Clone()
+		opts.Checkers = &checkers
+		parsedConfig.CompilerOptions = opts
 	}
 	return &ParsedCommandLine{
 		ParsedConfig:        &parsedConfig,

@@ -40,11 +40,11 @@ func (w *fileWatcher) walk(root string, fn func(path string, file watchedFile) b
 				}
 				continue
 			}
-			info, err := entry.Info()
-			if err != nil {
+			stat, infoErr := entry.Info()
+			if infoErr != nil {
 				continue
 			}
-			if !fn(path, watchedFile{modTime: info.ModTime().UnixNano(), size: info.Size(), exists: true}) {
+			if !fn(path, watchedFile{modTime: stat.ModTime().UnixNano(), size: stat.Size(), exists: true}) {
 				return false
 			}
 		}

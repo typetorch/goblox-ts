@@ -448,7 +448,6 @@ func computeCheckerAssociations(program *Program, checkerCount int) []int {
 	}
 	if sourceFilesOnly && totalBaseWeight == 0 {
 		// no source files: weigh every file as usual
-		sourceFilesOnly = false
 		for i, file := range program.files {
 			baseWeight := getCheckerAssociationBaseWeight(file.NodeCount, len(file.Text()))
 			totalBaseWeight += baseWeight

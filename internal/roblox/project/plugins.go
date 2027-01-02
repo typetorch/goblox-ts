@@ -237,8 +237,9 @@ func runPluginsPerChecker(ctx context.Context, program *compiler.Program, plugin
 				waveCount := 0
 				for _, i := range indices {
 					if c == nil || waveCount >= pluginWave {
-						c = nil
-						wavePlugins = nil
+						// the closure below keeps both variables alive: free the last wave before the next checker
+						c = nil           //nolint:ineffassign // see above
+						wavePlugins = nil //nolint:ineffassign // see above
 						c = program.NewStandaloneChecker()
 						wavePlugins = make([]Plugin, len(plugins))
 						for j, plugin := range plugins {

@@ -3,6 +3,8 @@ package transform
 // Port of TSTransformer/nodes/expressions/transformExpression.ts.
 
 import (
+	"slices"
+
 	"github.com/microsoft/typescript-go/internal/ast"
 	"github.com/microsoft/typescript-go/internal/roblox/diagnostics"
 	"github.com/microsoft/typescript-go/internal/roblox/luau"
@@ -149,6 +151,7 @@ func isDataLiteral(node *ast.Node) bool {
 	inner := skipDownwards(node)
 	switch inner.Kind {
 	case ast.KindArrayLiteralExpression:
+		// always an array or tuple type
 	case ast.KindObjectLiteralExpression:
 		if hasSpreadAssignment(inner) && isInGenericScope(inner) {
 			return false
@@ -159,6 +162,7 @@ func isDataLiteral(node *ast.Node) bool {
 	for outer := skipUpwards(node); inner != outer; inner = inner.Parent {
 		switch parent := inner.Parent; parent.Kind {
 		case ast.KindParenthesizedExpression, ast.KindNonNullExpression, ast.KindSatisfiesExpression:
+			// these keep the literal's type
 		default:
 			if !ast.IsConstAssertion(parent) {
 				return false
@@ -169,12 +173,7 @@ func isDataLiteral(node *ast.Node) bool {
 }
 
 func hasSpreadAssignment(objectLiteral *ast.Node) bool {
-	for _, property := range objectLiteral.AsObjectLiteralExpression().Properties.Nodes {
-		if ast.IsSpreadAssignment(property) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(objectLiteral.AsObjectLiteralExpression().Properties.Nodes, ast.IsSpreadAssignment)
 }
 
 // isInGenericScope is whether an enclosing declaration has type parameters, or is a class (whose `this`

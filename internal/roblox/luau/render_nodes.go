@@ -109,7 +109,7 @@ func writeBinaryExpression(state *RenderState, node *BinaryExpression) {
 	}
 	writeNode(state, node.Left)
 	state.out.WriteByte(' ')
-	state.out.WriteString(string(node.Operator))
+	state.out.WriteString(node.Operator)
 	state.out.WriteByte(' ')
 	writeNode(state, node.Right)
 	if parens {
@@ -316,7 +316,7 @@ func writeUnaryExpression(state *RenderState, node *UnaryExpression) {
 	if parens {
 		state.out.WriteByte('(')
 	}
-	state.out.WriteString(string(node.Operator))
+	state.out.WriteString(node.Operator)
 	if unaryNeedsSpace(node) {
 		state.out.WriteByte(' ')
 	}
@@ -379,7 +379,7 @@ func writeAssignment(state *RenderState, node *Assignment) {
 	state.out.WriteString(state.indent)
 	writeListOrNode(state, node.Left)
 	state.out.WriteByte(' ')
-	state.out.WriteString(string(node.Operator))
+	state.out.WriteString(node.Operator)
 	state.out.WriteByte(' ')
 	writeListOrNode(state, node.Right)
 	state.out.WriteString(getEnding(state, node))

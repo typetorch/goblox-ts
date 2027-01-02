@@ -686,15 +686,15 @@ func checkPrintedBlobs(t *testing.T, f *incrementalFixture) {
 	}
 	blobDir := dirs[0]
 	blobs := func() map[string]string {
-		entries, err := os.ReadDir(blobDir)
-		if err != nil {
-			t.Fatal(err)
+		entries, listErr := os.ReadDir(blobDir)
+		if listErr != nil {
+			t.Fatal(listErr)
 		}
 		result := map[string]string{}
 		for _, entry := range entries {
-			text, err := os.ReadFile(filepath.Join(blobDir, entry.Name()))
-			if err != nil {
-				t.Fatal(err)
+			text, readErr := os.ReadFile(filepath.Join(blobDir, entry.Name()))
+			if readErr != nil {
+				t.Fatal(readErr)
 			}
 			result[entry.Name()] = string(text)
 		}

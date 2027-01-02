@@ -367,19 +367,19 @@ func (r *RojoResolver) searchDirectory(directory string, item string) {
 			r.searchDirectory(childPath, child)
 			continue
 		}
-		real := r.fs.Realpath(childPath)
-		if r.linkedPlain[real] {
+		realPath := r.fs.Realpath(childPath)
+		if r.linkedPlain[realPath] {
 			continue
 		}
 		if r.linkedPlain == nil {
 			r.linkedPlain = map[string]bool{}
 		}
-		r.linkedPlain[real] = true
+		r.linkedPlain[realPath] = true
 		configFiles := len(r.configFiles)
 		r.searchDirectory(childPath, child)
 		if len(r.configFiles) > configFiles {
 			// found project files: another path to it maps them again, under its own instance path
-			delete(r.linkedPlain, real)
+			delete(r.linkedPlain, realPath)
 		}
 	}
 

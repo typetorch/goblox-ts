@@ -734,12 +734,12 @@ func tryIncrementalMiniBuild(
 				return nil
 			}
 			tmp := fmt.Sprintf("%s.%d.tmp", blob, time.Now().UnixNano())
-			if err := outputFile(tmp, []byte(text)); err != nil {
-				return err
+			if writeErr := outputFile(tmp, []byte(text)); writeErr != nil {
+				return writeErr
 			}
-			if err := os.Rename(tmp, blob); err != nil {
+			if renameErr := os.Rename(tmp, blob); renameErr != nil {
 				_ = os.Remove(tmp)
-				return err
+				return renameErr
 			}
 			return nil
 		}

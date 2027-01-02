@@ -617,10 +617,7 @@ func checkAndTransformFiles(
 	}
 
 	if waveFiles > 0 {
-		numWorkers := len(proxyProgram.PartitionFilesForCheckers(files))
-		if numWorkers < 1 {
-			numWorkers = 1
-		}
+		numWorkers := max(len(proxyProgram.PartitionFilesForCheckers(files)), 1)
 		order := make([]int, len(files))
 		for i := range files {
 			order[i] = i
@@ -653,7 +650,6 @@ func checkAndTransformFiles(
 					services = nil
 					servicesInit = false
 					servicesPanic = ""
-					multiTransformState = nil
 					c = proxyProgram.NewStandaloneChecker()
 					multiTransformState = transform.NewMultiTransformState()
 					waveCount = 0

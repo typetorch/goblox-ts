@@ -391,8 +391,8 @@ func collectProjectOutputs(fs vfs.FS, emitted []emittedOutput, compilerOptions *
 		if skipDir(dir) {
 			return
 		}
-		entries, err := readDirs.ReadDir(dir)
-		if err != nil {
+		entries, readErr := readDirs.ReadDir(dir)
+		if readErr != nil {
 			return
 		}
 		for _, entry := range entries {
@@ -681,8 +681,8 @@ func build(ctx context.Context, fs vfs.FS, cwd string, tsConfigPath string, opts
 		LogService.Write("parse tsconfig and project data")
 		benchmarkEnd(setupStart)
 	}
-	if result, ok, upToDateErr := tryUpToDate(ctx, fs, loaded, data, configPaths, opts); ok {
-		return result, upToDateErr
+	if upToDate, ok, upToDateErr := tryUpToDate(ctx, fs, loaded, data, configPaths, opts); ok {
+		return upToDate, upToDateErr
 	}
 	var program *compiler.Program
 	benchmarkIfVerbose("create program", func() {

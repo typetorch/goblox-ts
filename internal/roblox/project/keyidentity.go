@@ -6,6 +6,8 @@ package project
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -50,6 +52,9 @@ const (
 	goBuildIDReadSize = 32 * 1024
 	goBuildIDPrefix   = "\xff Go build ID: \""
 	goBuildIDSuffix   = "\"\n \xff"
+	// goBuildIDNote ends the header of the ELF note that holds the ID instead: type 4, owner "Go". The lengths
+	// of the owner and of the ID precede it.
+	goBuildIDNote = "\x04\x00\x00\x00Go\x00\x00"
 	// goBuildIDPartLength is the length of each part: the base64 of a 15-byte hash (cmd/go/internal/work
 	// hashToString)
 	goBuildIDPartLength = 20
@@ -66,20 +71,18 @@ func readGoBuildID(path string) (string, bool) {
 	defer file.Close()
 	data := make([]byte, goBuildIDReadSize)
 	n, err := io.ReadFull(file, data)
-	if err != nil && err != io.ErrUnexpectedEOF {
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return "", false
 	}
 	data = data[:n]
-	start := bytes.Index(data, []byte(goBuildIDPrefix))
-	if start < 0 {
-		return "", false
+	var id string
+	if bytes.HasPrefix(data, []byte("\x7fELF")) {
+		id = elfGoBuildID(data)
+	} else if _, rest, found := bytes.Cut(data, []byte(goBuildIDPrefix)); found {
+		if text, _, closed := bytes.Cut(rest, []byte(goBuildIDSuffix)); closed {
+			id = string(text)
+		}
 	}
-	rest := data[start+len(goBuildIDPrefix):]
-	end := bytes.Index(rest, []byte(goBuildIDSuffix))
-	if end < 0 {
-		return "", false
-	}
-	id := string(rest[:end])
 	parts := strings.Split(id, "/")
 	if len(parts) < 2 || len(parts) > 4 {
 		return "", false
@@ -95,6 +98,25 @@ func readGoBuildID(path string) (string, bool) {
 		}
 	}
 	return id, true
+}
+
+// elfGoBuildID is the text of the Go build ID note in data, the start of an ELF file (the linker puts the notes
+// before the text segment), or "". Every platform goblox is built for is little-endian.
+func elfGoBuildID(data []byte) string {
+	for {
+		header, rest, found := bytes.Cut(data, []byte(goBuildIDNote))
+		if !found {
+			return ""
+		}
+		if len(header) >= 8 {
+			owner := binary.LittleEndian.Uint32(header[len(header)-8:])
+			length := binary.LittleEndian.Uint32(header[len(header)-4:])
+			if owner == 4 && uint64(length) <= uint64(len(rest)) {
+				return string(rest[:length])
+			}
+		}
+		data = rest
+	}
 }
 
 // canonicalJSON is text without the whitespace between its tokens and, with comments, without its // and /* */

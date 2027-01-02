@@ -2,6 +2,7 @@ package project
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"os"
 	"path/filepath"
@@ -101,6 +102,37 @@ func TestFileContentIdentity(t *testing.T) {
 	// the test binary itself is a Go executable with a build ID
 	if got := executableIdentity(); !strings.HasPrefix(got, "buildid ") {
 		t.Errorf("the test binary: %q, want its build ID", got)
+	}
+}
+
+// TestELFBuildID: a Linux executable has its build ID in a note, not in the text that Windows and macOS have.
+func TestELFBuildID(t *testing.T) {
+	t.Parallel()
+	const id = "AAAAAAAAAAAAAAAAAAAA/BBBBBBBBBBBBBBBBBBBB"
+	note := func(owner, length uint32, text string) string {
+		header := binary.LittleEndian.AppendUint32(nil, owner)
+		return string(binary.LittleEndian.AppendUint32(header, length)) + goBuildIDNote + text
+	}
+	good := note(4, uint32(len(id)), id)
+	for name, c := range map[string]struct {
+		content string
+		want    bool
+	}{
+		"note":              {"\x7fELF" + strings.Repeat("\x00", 4000) + good, true},
+		"after another one": {"\x7fELF" + note(5, 4, "....") + good, true},
+		"too long":          {"\x7fELF" + note(4, 1<<31, id), false},
+		"cut off":           {"\x7fELF" + good[:len(good)-1], false},
+		"no lengths":        {"\x7fELF" + goBuildIDNote + id, false},
+		"set by hand":       {"\x7fELF" + note(4, 4, "mine"), false},
+		"not ELF":           {strings.Repeat("\x00", 64) + good, false},
+	} {
+		file := filepath.Join(t.TempDir(), "goblox")
+		if err := os.WriteFile(file, []byte(c.content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := readGoBuildID(file); ok != c.want || ok && got != id {
+			t.Errorf("%s: %q, %v", name, got, ok)
+		}
 	}
 }
 
@@ -238,7 +270,7 @@ func TestIncrementalKeyFormatting(t *testing.T) { //nolint:paralleltest // Build
 		t.Skipf("no @rbxts/compiler-types in the oracle (set GOBLOX_ORACLE): %v", err)
 	}
 	registerLiteralDouble()
-	for _, plugins := range []bool{false, true} {
+	for _, plugins := range []bool{false, true} { //nolint:paralleltest // Build uses the global LogService and DiagnosticService.
 		t.Run(map[bool]string{false: "plugins=false", true: "plugins=true"}[plugins], func(t *testing.T) {
 			runIncrementalKeyFormatting(t, rbxts, plugins)
 		})

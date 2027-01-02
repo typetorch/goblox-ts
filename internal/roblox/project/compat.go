@@ -50,8 +50,7 @@ func isCompatRewrittenPath(p string) bool {
 // while preserving exact newline counts (so every declaration keeps its exact line and column number)
 // and keeping any comment containing @metadata or followed by code on the same line.
 func stripGeneratedDtsComments(src string) string {
-	first := strings.Index(src, "/**")
-	if first < 0 {
+	if !strings.Contains(src, "/**") {
 		return src
 	}
 	out := make([]byte, 0, len(src)/2)

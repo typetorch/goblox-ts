@@ -165,6 +165,7 @@ func TestSolveEquivalence(t *testing.T) {
 				case k == 4:
 					l.Push(Create(&VariableDeclaration{Left: Id(ids[r.Intn(len(ids))]), Right: Nil()}))
 				case depth == 0:
+					// the innermost lists hold no nested statements
 				case k == 5:
 					l.Push(Create(&DoStatement{Statements: stmts(depth - 1)}))
 				case k == 6:

@@ -2,8 +2,10 @@ package project
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"maps"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -68,13 +70,14 @@ func TestRojoWalkReadaheadSame(t *testing.T) {
 	}
 	check := func(fs vfs.FS) string {
 		if err := checkRojoProject(fs, "/p/default.project.json"); err != nil {
-			text := err.Error()
-			if d, ok := err.(*diagnostics.DiagnosticError); ok {
+			var text strings.Builder
+			text.WriteString(err.Error())
+			if d, ok := errors.AsType[*diagnostics.DiagnosticError](err); ok {
 				for _, x := range d.Diagnostics {
-					text += "|" + x.String()
+					text.WriteString("|" + x.String())
 				}
 			}
-			return text
+			return text.String()
 		}
 		return ""
 	}

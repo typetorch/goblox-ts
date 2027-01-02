@@ -239,7 +239,7 @@ var stubScenarios = []stubScenario{
 
 func TestStaleStubScenarios(t *testing.T) { //nolint:paralleltest // Build uses the global LogService and DiagnosticService.
 	rbxts := stubTestRbxts(t)
-	for _, mode := range stubTestModes {
+	for _, mode := range stubTestModes { //nolint:paralleltest // Build uses the global LogService and DiagnosticService.
 		for _, scenario := range stubScenarios {
 			t.Run(mode.name+"/"+scenario.name, func(t *testing.T) {
 				f := newStubFixture(t, rbxts, mode, scenario.files)
@@ -298,7 +298,7 @@ func (file *randomStubFile) text(i int) string {
 	if file.star {
 		fmt.Fprintf(&b, "export * from \"./f%d\";\n", file.deps[len(file.deps)-1])
 	}
-	typ, literal := "number", fmt.Sprint(file.literal)
+	typ, literal := "number", strconv.Itoa(file.literal)
 	if file.isString {
 		typ, literal = "string", fmt.Sprintf("%q", fmt.Sprint("s", file.literal))
 	}
@@ -340,7 +340,7 @@ func TestStaleStubRandom(t *testing.T) { //nolint:paralleltest // Build uses the
 		maxSteps, _ = strconv.Atoi(raw)
 		budget = time.Duration(maxSteps) * time.Second
 	}
-	for mi, mode := range stubTestModes {
+	for mi, mode := range stubTestModes { //nolint:paralleltest // Build uses the global LogService and DiagnosticService.
 		t.Run(mode.name, func(t *testing.T) {
 			rng := rand.New(rand.NewPCG(seed, uint64(mi)))
 			files := []*randomStubFile{

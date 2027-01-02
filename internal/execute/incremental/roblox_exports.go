@@ -179,11 +179,11 @@ func (p *Program) computeMissingSignaturesFiltered(ctx context.Context, allow fu
 	buckets := p.program.PartitionFilesForCheckers(todo)
 	sigWaveSize := 0
 	if len(todo) >= 150 {
-		if raw := os.Getenv("GOBLOX_CHECKER_WAVE"); raw != "" {
+		if raw := os.Getenv("GOBLOX_CHECKER_WAVE"); raw != "" { //nolint:forbidigo // a goblox tuning switch, not a host file.
 			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 				sigWaveSize = n
 			}
-		} else if os.Getenv("GOBLOX_LOW_MEMORY") == "1" {
+		} else if os.Getenv("GOBLOX_LOW_MEMORY") == "1" { //nolint:forbidigo // a goblox tuning switch, not a host file.
 			sigWaveSize = 200
 		}
 	}

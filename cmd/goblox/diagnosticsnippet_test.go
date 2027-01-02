@@ -2,14 +2,15 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/microsoft/typescript-go/internal/json"
 	"github.com/microsoft/typescript-go/internal/roblox/project"
 	"github.com/microsoft/typescript-go/internal/tspath"
 )
@@ -126,8 +127,8 @@ func TestCommentDirectiveSnippets(t *testing.T) { //nolint:paralleltest // Build
 		t.Fatal(err)
 	}
 	var fixture struct {
-		Project  json.RawMessage `json:"project"`
-		Tsconfig json.RawMessage `json:"tsconfig"`
+		Project  json.Value `json:"project"`
+		Tsconfig json.Value `json:"tsconfig"`
 		Cases    map[string]struct {
 			Files  map[string]string `json:"files"`
 			Rbxtsc string            `json:"rbxtsc"`
@@ -150,9 +151,7 @@ func TestCommentDirectiveSnippets(t *testing.T) { //nolint:paralleltest // Build
 					"default.project.json": string(fixture.Project),
 					"tsconfig.json":        string(fixture.Tsconfig),
 				}
-				for file, text := range c.Files {
-					files[file] = text
-				}
+				maps.Copy(files, c.Files)
 				dir := writeSnippetProject(t, files)
 				got, stderr := runSnippetBuild(t, dir, b, nil)
 				if got != want {

@@ -1,6 +1,7 @@
 package readahead
 
 import (
+	iofs "io/fs"
 	"os"
 	"path/filepath"
 
@@ -14,7 +15,7 @@ type ReadDirs struct {
 }
 
 type readDirResult struct {
-	entries []os.DirEntry
+	entries []iofs.DirEntry
 	err     error
 }
 
@@ -22,7 +23,7 @@ type readDirResult struct {
 // (given with slashes); nil reads ahead everywhere.
 func NewReadDirs(skip func(path string) bool) *ReadDirs {
 	return &ReadDirs{lister: newLister(func(path string) readDirResult {
-		entries, err := os.ReadDir(path)
+		entries, err := os.ReadDir(path) //nolint:forbidigo // this is the read-ahead of os.ReadDir.
 		return readDirResult{entries, err}
 	}, func(path string, result readDirResult) []string {
 		var children []string
@@ -38,9 +39,9 @@ func NewReadDirs(skip func(path string) bool) *ReadDirs {
 }
 
 // ReadDir is os.ReadDir(path). The entries are shared with the read-ahead and must not be modified.
-func (r *ReadDirs) ReadDir(path string) ([]os.DirEntry, error) {
+func (r *ReadDirs) ReadDir(path string) ([]iofs.DirEntry, error) {
 	// the read-ahead names folders with slashes (nodepath), whichever separator the caller uses
-	result := r.lister.get(filepath.ToSlash(path))
+	result := r.lister.get(filepath.ToSlash(path)) //nolint:forbidigo // the callers walk with native paths.
 	return result.entries, result.err
 }
 

@@ -218,6 +218,7 @@ func computeExportSig(fileName string, dtsText string, hasDiag bool, salt string
 				}
 			}
 		case ast.KindEmptyStatement:
+			// declares and exports nothing
 		default:
 			// Unexpected top-level statement in .d.ts: fall back conservatively
 			return &fileExportSig{WholeOnly: true}
